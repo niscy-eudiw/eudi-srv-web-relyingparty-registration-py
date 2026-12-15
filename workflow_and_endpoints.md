@@ -9,6 +9,7 @@ Step-by-step guide for authentication, entity creation, management and certifica
 - [Authentication Flow](#authentication-flow)
 - [Recommended Workflow](#recommended-workflow)
 - [End-to-End Example](#end-to-end-example)
+- [Public Read API](#public-read-api)
 - [Swagger](#swagger)
 
 ---
@@ -393,7 +394,7 @@ curl --location 'https://registry.serviceproviders.eudiw.dev/provided_attestatio
                 {
                     "frameworkType": "etsi_tl",
                     "value": "https://ec.europa.eu/tools/lotl/eu-lotl.xml",
-                    "isLoTE": false
+                    "isLOTE": false
                 }
             ]
         }
@@ -403,7 +404,7 @@ curl --location 'https://registry.serviceproviders.eudiw.dev/provided_attestatio
 
 TS5 1.6.1 ProvidedAttestation: `format`, `type` (scheme URI, or `vct` / `doctype`) and optional
 `trustedAuthorities` (TS11 4.3.3: `frameworkType` aki | etsi_tl | openid_federation, `value`,
-`isLoTE` only with etsi_tl).
+`isLOTE` only with etsi_tl; named as in the TS5 OpenAPI v1.6.1, TS11 names it `isLoTE`).
 
 ### Step 11 - Create Supervisory Authority
 #### POST /supervisory_authority/create
@@ -530,6 +531,51 @@ curl --location 'https://registry.serviceproviders.eudiw.dev/intended_use/certif
     "intended_use_id": <intended_use_id>
 }'
 ``` 
+
+## Public Read API
+
+Open read API of TS5 1.6.1 §3.1 (OpenAPI `ts5-openapi31-registrar-api.yml` v1.6.1). No authentication.
+The responses are compact JWS (`application/jwt`, ES256) with `kid` in the header; the key is published
+in `GET /jwks.json`, also given in the `x-jku-url` response header. The payload is
+`{"iss": <registry>, "iat": <time>, "data": ...}`.
+
+| Method | Returns | Not found |
+| ------ | ------- | --------- |
+| `GET /wrp?...` | `data`: array of Wallet Relying Parties, `pagination` | 200 with `data: []` |
+| `GET /wrp/{identifier}` | `data`: the Wallet Relying Party | 404 |
+| `GET /wrp/{identifier}/services/{serviceIdentifier}` | `data`: the Wallet Relying Party with only that service | 404 |
+| `GET /wrp/check-intended-use?...` | `data`: `{"isRegistered": true/false, "details": ...}` | 404 if `identifier` is not registered |
+| `GET /jwks.json` | JWK Set of the signing key | |
+
+`identifier` accepts the registered value (`123456789`) or its semantic form, as in the certificates and in a
+ServiceReference (`VATPT-123456789`, `LEIXG-<LEI>`), so a reference in `usesIntermediaries` can be followed
+with `/wrp/{identifier}/services/{serviceIdentifier}`.
+
+Query parameters (camelCase; unknown, repeated or empty parameters answer 400):
+
+- `GET /wrp`: `identifier`, `serviceIdentifier`, `legalName`, `tradeName`, `policy`, `entitlement`,
+  `providedAttestation`, `credentialMeta`, `credentialFormat`, `claimPath`, `usesIntermediary`,
+  `isIntermediary` (`true`/`false`), `intendedUseIdentifier`, `limit` (1 to 100, default 20), `cursor`.
+- `GET /wrp/check-intended-use`: `identifier`, `serviceIdentifier`, `intendedUseIdentifier`,
+  `credentialFormat`, `claimPath`, `credentialMeta`, `policy`. `isRegistered` is false when the matching
+  Intended Use is revoked (`revokedAt` today or earlier).
+
+`+` must be percent-encoded (`dc%2Bsd-jwt`); otherwise it is decoded as a space. `claimPath` is a claim
+name (`IBAN`) or a JSON path (`["address","street"]`).
+
+``` code
+curl 'https://registry.serviceproviders.eudiw.dev/wrp?identifier=VATPT-123456789&credentialFormat=dc%2Bsd-jwt&limit=10'
+
+curl 'https://registry.serviceproviders.eudiw.dev/wrp/VATPT-123456789/services/my-wallet-service'
+
+curl 'https://registry.serviceproviders.eudiw.dev/wrp/check-intended-use?identifier=VATPT-123456789&intendedUseIdentifier=<intendedUseIdentifier>&claimPath=given_name'
+```
+
+Pagination: when `pagination.has_next_page` is true, repeat the request with the same filters and
+`cursor=<pagination.next_cursor>`.
+
+Not returned in the open API (justified deviations): `postalAddress` (TS5 §3.1.1) and
+`naturalPerson.dateOfBirth` / `placeOfBirth` (personal data).
 
 ## Swagger
 

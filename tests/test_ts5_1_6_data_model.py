@@ -335,7 +335,7 @@ def attestation_writes(monkeypatch, owned):
 def test_provided_attestation_is_format_type_and_trusted_authorities(client, attestation_writes):
     response = create_provided_attestation(client, trustedAuthorities=[
         {"frameworkType": "aki", "value": "s9tIpPmhxdiuNkHMEWNpYim8S8Y"},
-        {"frameworkType": "etsi_tl", "value": "https://tl.test/lotl.xml", "isLoTE": True},
+        {"frameworkType": "etsi_tl", "value": "https://tl.test/lotl.xml", "isLOTE": True},
     ])
 
     assert response.status_code == 201, response.get_data(as_text=True)
@@ -357,10 +357,10 @@ def test_provided_attestation_without_type_is_400(client, attestation_writes):
 @pytest.mark.parametrize("authority, message", [
     ({"frameworkType": "x509", "value": "v"},
      "Invalid trustedAuthorities.frameworkType. Must be one of: aki, etsi_tl, openid_federation"),
-    ({"frameworkType": "aki", "value": "v", "isLoTE": False},
-     "trustedAuthorities.isLoTE can only be used with frameworkType 'etsi_tl'."),
-    ({"frameworkType": "etsi_tl", "value": "v", "isLoTE": "yes"},
-     "trustedAuthorities.isLoTE must be a boolean."),
+    ({"frameworkType": "aki", "value": "v", "isLOTE": False},
+     "trustedAuthorities.isLOTE can only be used with frameworkType 'etsi_tl'."),
+    ({"frameworkType": "etsi_tl", "value": "v", "isLOTE": "yes"},
+     "trustedAuthorities.isLOTE must be a boolean."),
     ({"frameworkType": "openid_federation", "value": 42},
      "trustedAuthorities.value must be a non-empty string."),
 ])
@@ -384,7 +384,7 @@ def test_provided_attestation_list_nests_trusted_authorities(monkeypatch, client
     assert response.status_code == 200, response.get_data(as_text=True)
     assert response.get_json()["data"]["provided_attestation"] == [
         {"provided_attestation_id": 1, "format": "dc+sd-jwt", "type": "urn:eudi:pid:1", "trustedAuthorities": [
-            {"frameworkType": "etsi_tl", "value": "https://tl.test/lotl.xml", "isLoTE": True},
+            {"frameworkType": "etsi_tl", "value": "https://tl.test/lotl.xml", "isLOTE": True},
             {"frameworkType": "aki", "value": "s9tIpPmhxdiuNkHMEWNpYim8S8Y"},
         ]},
         {"provided_attestation_id": 2, "format": "mso_mdoc", "type": "eu.europa.ec.eudi.pid.1", "trustedAuthorities": []},
@@ -425,6 +425,6 @@ def test_wrp_service_json(monkeypatch):
     assert svc["provides_attestations"] == [{
         "id": 61, "format": "dc+sd-jwt", "type": "urn:eudi:pid:1", "trustedAuthorities": [
             {"frameworkType": "aki", "value": "AKI"},
-            {"frameworkType": "etsi_tl", "value": "https://tl.test", "isLoTE": False},
+            {"frameworkType": "etsi_tl", "value": "https://tl.test", "isLOTE": False},
         ],
     }]

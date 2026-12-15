@@ -6,8 +6,9 @@ rejected with a 400. The accepted cases are regression tests: a rule such as
 "each element must be a string" must not come back.
 
 The round trip checks that null and 0 are stored, listed and signed into the
-WRPRC (JSON and CBOR) as given. /wrp/check-intended-use is covered in
-test_check_intended_use.py. The database is mocked.
+WRPRC (JSON and CBOR) as given. The claimPath parameter of the read API is covered in
+test_public_read_api.py and test_check_intended_use.py (validation) and
+test_public_read_api_mariadb.py (matching). The database is mocked.
 """
 import json
 

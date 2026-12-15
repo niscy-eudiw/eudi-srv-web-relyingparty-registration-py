@@ -21,6 +21,7 @@ This models.py file contains functions related to queries to add data to DB (use
 """
 import json
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 
 import pymysql
@@ -45,7 +46,7 @@ class DuplicateCredentialError(DuplicateError):
 WRP_SERVICE_STATUS_ACTIVE = "active"
 WRP_SERVICE_STATUSES = (WRP_SERVICE_STATUS_ACTIVE, "suspended", "revoked")
 
-# TS11 4.3.3 TrustAuthority.frameworkType; isLoTE is only used with etsi_tl
+# TS11 4.3.3 TrustAuthority.frameworkType; isLOTE (TS11 isLoTE) is only used with etsi_tl
 TRUST_FRAMEWORK_TYPES = ("aki", "etsi_tl", "openid_federation")
 TRUST_FRAMEWORK_TYPE_LOTE = "etsi_tl"
 
@@ -98,10 +99,12 @@ def service_reference(identifier, service_identifier, registry_uri):
     return {"identifier": identifier, "serviceIdentifier": service_identifier, "registryURI": registry_uri}
 
 def trust_authority(framework_type, value, is_lote):
-    """TS11 4.3.3 TrustAuthority; isLoTE only when it is set (etsi_tl)."""
+    """TrustAuthority (TS5 OpenAPI v1.6.1, from TS11 4.3.3); isLOTE only when it is set (etsi_tl).
+
+    The TS5 OpenAPI and JSON data model name it isLOTE (TS11: isLoTE); the TS5 API is followed."""
     obj = {"frameworkType": framework_type, "value": value}
     if is_lote is not None:
-        obj["isLoTE"] = bool(is_lote)
+        obj["isLOTE"] = bool(is_lote)
     return obj
 
 def is_claim_path(value):
@@ -396,6 +399,7 @@ def get_legal_person(user_id):
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
+        raise_on_public_read(e)
         return []
     finally:
         if connection:
@@ -994,6 +998,7 @@ def get_legal_entity(user_id):
                     SELECT 
                         le.id,
                         le.country,
+                        le.legal_person_id,
 
                         lepa.address,
                         leiu.uri,
@@ -1035,7 +1040,10 @@ def get_legal_entity(user_id):
                     LEFT JOIN identifier i
                         ON i.id = lei.identifier_id
 
-                    WHERE le.user_id = %s;
+                    WHERE le.user_id = %s
+
+                    -- identifier[0] is the semantic identifier of the certificates and of the ServiceReferences
+                    ORDER BY le.id, lei.id;
                     """
 
             cursor.execute(query, (user_id,))
@@ -1044,7 +1052,7 @@ def get_legal_entity(user_id):
             result = {}
 
             for (
-                le_id, country,
+                le_id, country, legal_person_id,
                 address, uri, email, phone,
                 i_id, identifier, id_type,
                 legal_name,
@@ -1054,6 +1062,7 @@ def get_legal_entity(user_id):
                 if le_id not in result:
                     result[le_id] = {
                         "legal_entity_id": le_id,
+                        "legal_person_id": legal_person_id,
                         "country": country,
                         "postalAddress": [],
                         "infoURI": [],
@@ -1110,6 +1119,7 @@ def get_legal_entity(user_id):
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
+        raise_on_public_read(e)
         return []
     finally:
         if connection:
@@ -1554,6 +1564,7 @@ def get_provider(user_id):
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
+        raise_on_public_read(e)
         return []
     finally:
         if connection:
@@ -2694,6 +2705,7 @@ def get_wrp(user_id):
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
+        raise_on_public_read(e)
         return []
     finally:
         if connection:
@@ -2831,7 +2843,10 @@ def get_wrp_service(user_id):
                 LEFT JOIN policy pol
                     ON pol.id = wsp.policy_id
 
-                WHERE wrp.user_id = %s;
+                WHERE wrp.user_id = %s
+
+                -- supportURI[0] is the public supportURI; stable order of the arrays
+                ORDER BY wrps.id, su.id, iu.id, pa.id, pata.id;
                 """
             
             cursor.execute(query, (user_id,))
@@ -2958,6 +2973,7 @@ def get_wrp_service(user_id):
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
+        raise_on_public_read(e)
         return []
     finally:
         if connection:
@@ -3802,6 +3818,7 @@ def get_intended_use(user_id):
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
+        raise_on_public_read(e)
         return []
     finally:
         if connection:
@@ -4463,394 +4480,493 @@ def insert_claim(credential_id, path, cursor=None):
             cursor.close()
             connection.close()
 
-def search_wrp_public(
-    identifier=None,
-    legalname=None,
-    tradename=None,
-    policy=None,
-    entitlement=None,
-    providesattestation=None,
-    intendeduseidentifier=None,
-    isintermediary=None,
-    usesintermediary=None,
-    wrp_ids=None
-):
-    """Public Wallet Relying Party projection (GET /wrp).
+# --- Public read API (TS5 1.6.1 §3.1, OpenAPI ts5-openapi31-registrar-api.yml v1.6.1) -------------
 
-    wrp_ids (internal, not a query parameter) restricts the result to those Wallet Relying Parties;
-    GET /wrp/{identifier} uses it so both endpoints return the same object.
-    """
+# Set only by the public read API (strict_reads): the getters it reuses from /list_full_info then raise
+# DatabaseError instead of logging and returning [], so that a failed read is a 500 and not a signed,
+# incomplete 200. The management API keeps its behaviour (the flag is off).
+_public_read = ContextVar("public_read", default=False)
+
+def raise_on_public_read(e):
+    """In the except of a getter used by the public read API: re-raise the error on that path."""
+    if _public_read.get():
+        raise _map_db_error(e) from e
+
+@contextmanager
+def strict_reads():
+    token = _public_read.set(True)
     try:
-        connection = conn()
-        if not connection:
-            return []
+        yield
+    finally:
+        _public_read.reset(token)
 
-        cursor = connection.cursor()
 
-        query = """
-            SELECT 
-                wrp.id,
-                wrp.trade_name,
-                wrps.is_intermediary,
+# Intended Use filters of GET /wrp and GET /wrp/check-intended-use: they must hold for the same Intended Use,
+# and credentialFormat / credentialMeta / claimPath for the same Credential (and Claim).
+INTENDED_USE_FILTERS = ("intendedUseIdentifier", "credentialFormat", "credentialMeta", "claimPath")
+CREDENTIAL_FILTERS = ("credentialFormat", "credentialMeta", "claimPath")
 
-                mls.lang,
-                mls.content,
+@contextmanager
+def read_cursor():
+    """Cursor of the public read API. Database errors raise DatabaseError (HTTP 500) instead of being
+    returned as an empty result, which the API would sign as "no match"."""
+    connection = conn()
+    if connection is None:
+        raise DatabaseError("Could not connect to the database")
+    cursor = connection.cursor()
+    try:
+        yield cursor
+    except pymysql.MySQLError as e:
+        logger.error(f"Public read error: {e}")
+        raise _map_db_error(e) from e
+    finally:
+        cursor.close()
+        connection.close()
 
-                we.entitlement,
+def _like_contains(value):
+    """LIKE pattern for a substring match: % _ and \\ of the value are literal."""
+    return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
-                pol.policy_uri,
+def _identifier_sql(identifier):
+    """Condition: the Wallet Relying Party (alias wrp) has the identifier.
 
-                wui.id,
+    identifier = {"value": str, "semantic": [(type, country or None, value), ...]}, built by the routes:
+    value is compared with Identifier.identifier as given (e.g. 123456789); each semantic candidate
+    (e.g. VATPT-123456789, the ServiceReference identifier) with the identifier type, its value and, except
+    for LEI (XG), the Legal Entity country.
+    """
+    conditions = ["i.identifier = %s"]
+    params = [identifier["value"]]
+    for identifier_type, country, value in identifier["semantic"]:
+        if country is None:
+            conditions.append("(i.type = %s AND i.identifier = %s)")
+            params += [identifier_type, value]
+        else:
+            conditions.append("(i.type = %s AND i.identifier = %s AND le.country = %s)")
+            params += [identifier_type, value, country]
 
-                pa.format
+    sql = f"""EXISTS (
+                SELECT 1 FROM provider p
+                JOIN legal_entity le ON le.id = p.legal_entity_id
+                JOIN legal_entity_identifier lei ON lei.legal_entity_id = le.id
+                JOIN identifier i ON i.id = lei.identifier_id
+                WHERE p.id = wrp.provider_id AND ({" OR ".join(conditions)}))"""
+    return sql, params
 
-            FROM wallet_relying_party wrp
+def _intended_use_sql(filters, privacy_policy=None):
+    """Joins, conditions and params on an Intended Use (alias iu) for the Intended Use filters.
 
-            LEFT JOIN wallet_relying_party_service wrps
-                ON wrps.wallet_relying_party_id = wrp.id
+    credentialMeta: a "vct" value in meta.vct_values or the meta.doctype_value (exact).
+    claimPath: a parsed claims path pointer, compared as JSON (#55); MariaDB 10.6 has no JSON_EQUALS, so both
+    sides go through JSON_COMPACT and the value is serialized as the stored paths are (json.dumps).
+    Stored values that are not JSON (legacy rows, #51) do not match.
+    """
+    joins, conditions, params = [], [], []
 
-            LEFT JOIN wrp_srv_description wsd
-                ON wsd.wrp_service_id = wrps.id
+    if filters.get("intendedUseIdentifier") is not None:
+        conditions.append("iu.intended_use_identifier = %s")
+        params.append(filters["intendedUseIdentifier"])
 
-            LEFT JOIN multilanguage_string mls
-                ON mls.id = wsd.mls_id
+    if any(filters.get(name) is not None for name in CREDENTIAL_FILTERS):
+        joins += [
+            "JOIN intended_use_credential iuc ON iuc.intended_use_id = iu.id",
+            "JOIN credential c ON c.id = iuc.credential_id",
+        ]
 
-            LEFT JOIN wrp_entitlement we
-                ON we.wrp_service_id = wrps.id
+    if filters.get("credentialFormat") is not None:
+        conditions.append("c.format = %s")
+        params.append(filters["credentialFormat"])
 
-            LEFT JOIN provider p
-                ON p.id = wrp.provider_id
+    if filters.get("credentialMeta") is not None:
+        conditions.append(
+            "(JSON_CONTAINS(JSON_EXTRACT(c.meta, '$.vct_values'), JSON_QUOTE(%s))"
+            " OR JSON_VALUE(c.meta, '$.doctype_value') = %s)"
+        )
+        params += [filters["credentialMeta"], filters["credentialMeta"]]
 
-            LEFT JOIN provider_policy pp
-                ON pp.provider_id = p.id
+    if filters.get("claimPath") is not None:
+        joins.append("JOIN claim cl ON cl.credential_id = c.id")
+        conditions.append("JSON_COMPACT(cl.path) = JSON_COMPACT(%s)")
+        params.append(serialize_json(filters["claimPath"]))
 
-            LEFT JOIN policy pol
-                ON pol.id = pp.policy_id
+    if privacy_policy is not None:
+        conditions.append("""EXISTS (
+                SELECT 1 FROM intended_use_policy iup JOIN policy pol ON pol.id = iup.policy_id
+                WHERE iup.intended_use_id = iu.id AND pol.policy_uri = %s)""")
+        params.append(privacy_policy)
 
-            LEFT JOIN wrp_uses_intermediary wui
-                ON wui.wrp_service_id = wrps.id
+    return joins, conditions, params
 
-            LEFT JOIN wrp_provided_attestation wrppa
-                ON wrppa.wrp_service_id = wrps.id
+def _public_wrp_conditions(filters):
+    """Conditions of GET /wrp, split by layer (aliases wrp and s).
 
-            LEFT JOIN provided_attestation pa
-                ON pa.id = wrppa.provided_attestation_id
+    Returns a dict:
+      wrp:      [(sql, params)] on the Wallet Relying Party (identifier, legalName)
+      service:  [(sql, params)] on one service s, which may also read wrp: the service filters, plus
+                tradeName and policy as "matched by the WRP OR by this service"
+      wrp_only: [(sql, params)] the WRP side of tradeName and policy
+      service_filtered: True when a filter exists only at the service layer
+    """
+    wrp, service, wrp_only = [], [], []
+    service_filtered = False
 
-            WHERE 1=1
-        """
+    if filters.get("identifier") is not None:
+        wrp.append(_identifier_sql(filters["identifier"]))
 
-        params = []
+    if filters.get("legalName") is not None:
+        wrp.append(("""EXISTS (
+                SELECT 1 FROM provider p
+                JOIN legal_entity le ON le.id = p.legal_entity_id
+                JOIN legal_person_name lpn ON lpn.legal_person_id = le.legal_person_id
+                WHERE p.id = wrp.provider_id AND lpn.name LIKE %s)""", [_like_contains(filters["legalName"])]))
 
-        # filters
+    # tradeName: WRP tradeName OR serviceTradeName (case-insensitive substring; utf8mb4_general_ci)
+    if filters.get("tradeName") is not None:
+        pattern = _like_contains(filters["tradeName"])
+        wrp_only.append(("wrp.trade_name LIKE %s", [pattern]))
+        service.append(("(wrp.trade_name LIKE %s OR s.service_trade_name LIKE %s)", [pattern, pattern]))
 
-        if wrp_ids is not None:
-            if not wrp_ids:
-                return []
-            query += " AND wrp.id IN (" + ", ".join(["%s"] * len(wrp_ids)) + ")"
-            params.extend(wrp_ids)
+    # policy: Provider.policy OR WalletRelyingPartyService.issuerPolicies OR IntendedUse.privacyPolicy
+    if filters.get("policy") is not None:
+        uri = filters["policy"]
+        provider_policy = """EXISTS (
+                SELECT 1 FROM provider_policy pp JOIN policy pol ON pol.id = pp.policy_id
+                WHERE pp.provider_id = wrp.provider_id AND pol.policy_uri = %s)"""
+        wrp_only.append((provider_policy, [uri]))
+        service.append((f"""({provider_policy}
+                OR EXISTS (
+                    SELECT 1 FROM wrp_service_policy wsp JOIN policy pol ON pol.id = wsp.policy_id
+                    WHERE wsp.wrp_service_id = s.id AND pol.policy_uri = %s)
+                OR EXISTS (
+                    SELECT 1 FROM wrp_intended_use wiu
+                    JOIN intended_use_policy iup ON iup.intended_use_id = wiu.intended_use_id
+                    JOIN policy pol ON pol.id = iup.policy_id
+                    WHERE wiu.wrp_service_id = s.id AND pol.policy_uri = %s))""", [uri, uri, uri]))
 
-        if tradename:
-            query += " AND wrp.trade_name LIKE %s"
-            params.append(f"%{tradename}%")
+    pure = []
 
-        if isintermediary is not None:
-            query += """
-                AND wrp.id IN (
-                    SELECT s.wallet_relying_party_id
-                    FROM wallet_relying_party_service s
-                    WHERE s.is_intermediary = %s
-                )
-            """
-            params.append(isintermediary)
+    if filters.get("serviceIdentifier") is not None:
+        pure.append(("s.service_identifier = %s", [filters["serviceIdentifier"]]))
 
-        if entitlement:
-            query += """
-                AND wrp.id IN (
-                    SELECT s.wallet_relying_party_id
-                    FROM wallet_relying_party_service s
-                    JOIN wrp_entitlement we2 ON we2.wrp_service_id = s.id
-                    WHERE we2.entitlement LIKE %s
-                )
-            """
-            params.append(f"%{entitlement}%")
+    if filters.get("isIntermediary") is not None:
+        pure.append(("s.is_intermediary = %s", [1 if filters["isIntermediary"] else 0]))
 
-        if policy:
-            if policy:
-                query += """
-                    AND wrp.id IN (
-                        SELECT wrp2.id
-                        FROM wallet_relying_party wrp2
-                        JOIN provider p2 ON p2.id = wrp2.provider_id
-                        JOIN provider_policy pp2 ON pp2.provider_id = p2.id
-                        JOIN policy pol2 ON pol2.id = pp2.policy_id
-                        WHERE pol2.policy_uri LIKE %s
-                    )
-                """
-                params.append(f"%{policy}%")
+    if filters.get("entitlement") is not None:
+        uri = filters["entitlement"]
+        pure.append(("""(EXISTS (SELECT 1 FROM wrp_entitlement e WHERE e.wrp_service_id = s.id AND e.entitlement = %s)
+                OR EXISTS (SELECT 1 FROM wrp_sub_entitlement se WHERE se.wrp_service_id = s.id AND se.sub_entitlement = %s))""",
+                     [uri, uri]))
 
-        if providesattestation:
-            query += """
-                AND wrp.id IN (
-                    SELECT s.wallet_relying_party_id
-                    FROM wallet_relying_party_service s
-                    JOIN wrp_provided_attestation wrppa2
-                        ON wrppa2.wrp_service_id = s.id
-                    JOIN provided_attestation pa 
-                        ON pa.id = wrppa2.provided_attestation_id
-                    WHERE pa.format LIKE %s
-                )
-            """
-            params.append(f"%{providesattestation}%")
+    if filters.get("providedAttestation") is not None:
+        pure.append(("""EXISTS (
+                SELECT 1 FROM wrp_provided_attestation wpa
+                JOIN provided_attestation pa ON pa.id = wpa.provided_attestation_id
+                WHERE wpa.wrp_service_id = s.id AND pa.type = %s)""", [filters["providedAttestation"]]))
 
-        if intendeduseidentifier:
-            query += """
-                AND wrp.id IN (
-                    SELECT s.wallet_relying_party_id
-                    FROM wallet_relying_party_service s
-                    JOIN wrp_intended_use wiu2
-                        ON wiu2.wrp_service_id = s.id
-                    JOIN intended_use iu 
-                        ON iu.id = wiu2.intended_use_id
-                    WHERE iu.intended_use_identifier LIKE %s
-                )
-            """
-            params.append(f"%{intendeduseidentifier}%")
+    if filters.get("usesIntermediary") is not None:
+        pure.append(("""EXISTS (
+                SELECT 1 FROM wrp_uses_intermediary wui
+                WHERE wui.wrp_service_id = s.id AND wui.service_identifier = %s)""", [filters["usesIntermediary"]]))
 
-        if usesintermediary is not None:
-            if usesintermediary:
-                query += """
-                    AND wrp.id IN (
-                        SELECT s.wallet_relying_party_id
-                        FROM wallet_relying_party_service s
-                        JOIN wrp_uses_intermediary wui2 ON wui2.wrp_service_id = s.id
-                    )
-                """
+    if any(filters.get(name) is not None for name in INTENDED_USE_FILTERS):
+        joins, conditions, params = _intended_use_sql(filters)
+        pure.append((f"""EXISTS (
+                SELECT 1 FROM wrp_intended_use wiu
+                JOIN intended_use iu ON iu.id = wiu.intended_use_id
+                {" ".join(joins)}
+                WHERE wiu.wrp_service_id = s.id AND {" AND ".join(conditions)})""", params))
+
+    service_filtered = bool(pure)
+
+    return {"wrp": wrp, "service": service + pure, "wrp_only": wrp_only, "service_filtered": service_filtered}
+
+def _and(parts):
+    """AND of [(sql, params)]: (sql, params)."""
+    return " AND ".join(sql for sql, _ in parts), [p for _, params in parts for p in params]
+
+def search_wrp_public(filters, limit, after=0):
+    """GET /wrp: one page of matching Wallet Relying Parties (TS5 3.1.2), ordered by id.
+
+    A Wallet Relying Party matches when its own filters match and, if there are service layer filters, one of
+    its services matches all of them. It is returned with the services that match all the service layer
+    filters (all of them without service layer filters); serviceIdentifier leaves only that service.
+
+    tradeName and policy match the WRP or a service. Matched by the WRP, they do not isolate services: every
+    service of the WRP is returned, also when the same value also matches only some of its services (the WRP
+    match prevails). Matched only by services, only those services are returned. In SQL each of them is
+    "(WRP match OR service match)" on every service. services is [] only for a WRP without any service.
+
+    Returns (wrps, next_after): next_after is the id to continue after, None on the last page.
+    """
+    parts = _public_wrp_conditions(filters)
+
+    with read_cursor() as cursor:
+        query = "SELECT wrp.id FROM wallet_relying_party wrp WHERE wrp.id > %s"
+        params = [after]
+
+        if parts["wrp"]:
+            sql, values = _and(parts["wrp"])
+            query += " AND " + sql
+            params += values
+
+        if parts["service"]:
+            sql, values = _and(parts["service"])
+            exists = f"EXISTS (SELECT 1 FROM wallet_relying_party_service s WHERE s.wallet_relying_party_id = wrp.id AND {sql})"
+            if parts["service_filtered"]:
+                query += " AND " + exists
+                params += values
             else:
-                query += """
-                    AND wrp.id NOT IN (
-                        SELECT s.wallet_relying_party_id
-                        FROM wallet_relying_party_service s
-                        JOIN wrp_uses_intermediary wui2 ON wui2.wrp_service_id = s.id
-                        WHERE s.wallet_relying_party_id IS NOT NULL
-                    )
-                """
+                # Only tradeName / policy: matched by the WRP itself even if it has no service
+                wrp_sql, wrp_values = _and(parts["wrp_only"])
+                query += f" AND ({exists} OR ({wrp_sql}))"
+                params += values + wrp_values
 
-        # identifier (legal_entity_identifier)
-        if identifier:
-            query += """
-                AND wrp.id IN (
-                    SELECT wrp2.id
-                    FROM wallet_relying_party wrp2
-                    JOIN provider p2 ON p2.id = wrp2.provider_id
-                    JOIN legal_entity le2 ON le2.id = p2.legal_entity_id
-                    JOIN legal_entity_identifier lei ON lei.legal_entity_id = le2.id
-                    JOIN identifier i ON i.id = lei.identifier_id
-                    WHERE i.identifier LIKE %s
-                )
-            """
-            params.append(f"%{identifier}%")
-
-        # legalname
-        if legalname:
-            query += """
-                AND wrp.id IN (
-                    SELECT wrp3.id
-                    FROM wallet_relying_party wrp3
-                    JOIN provider p3 ON p3.id = wrp3.provider_id
-                    JOIN legal_entity le3 ON le3.id = p3.legal_entity_id
-                    JOIN legal_person_name lpn ON lpn.legal_person_id = le3.legal_person_id
-                    WHERE lpn.name LIKE %s
-                )
-            """
-            params.append(f"%{legalname}%")
+        query += " ORDER BY wrp.id LIMIT %s"
+        params.append(limit + 1)
 
         cursor.execute(query, tuple(params))
-        rows = cursor.fetchall()
+        wrp_ids = [row[0] for row in cursor.fetchall()]
 
-        # Agregation
-        result = {}
+        next_after = None
+        if len(wrp_ids) > limit:
+            wrp_ids = wrp_ids[:limit]
+            next_after = wrp_ids[-1]
 
-        for (
-            wrp_id,
-            trade_name,
-            is_intermediary,
-            lang,
-            content,
-            entitlement_val,
-            policy_uri,
-            uses_intermediary_id,
-            attestation_format
-        ) in rows:
+        service_ids = {wrp_id: [] for wrp_id in wrp_ids}
+        if wrp_ids:
+            query = (
+                "SELECT s.wallet_relying_party_id, s.id FROM wallet_relying_party_service s"
+                " JOIN wallet_relying_party wrp ON wrp.id = s.wallet_relying_party_id"
+                " WHERE s.wallet_relying_party_id IN (" + ", ".join(["%s"] * len(wrp_ids)) + ")"
+            )
+            params = list(wrp_ids)
+            if parts["service"]:
+                sql, values = _and(parts["service"])
+                query += " AND " + sql
+                params += values
+            query += " ORDER BY s.id"
 
-            if wrp_id not in result:
-                result[wrp_id] = {
-                    "tradeName": trade_name,
-                    "srvDescription": [],
-                    "entitlements": [],
-                    "providesAttestations": [],
-                    "isIntermediary": None,
-                    "usesIntermediary": None,
-                    "policyURI": None
-                }
+            cursor.execute(query, tuple(params))
+            for wrp_id, service_id in cursor.fetchall():
+                service_ids[wrp_id].append(service_id)
 
-            wrp = result[wrp_id]
+    return get_public_wrps(wrp_ids, service_ids), next_after
 
-            # isIntermediary: True if any of the WRP services is an intermediary
-            if is_intermediary:
-                wrp["isIntermediary"] = True
-            elif is_intermediary is not None and wrp["isIntermediary"] is None:
-                wrp["isIntermediary"] = False
+def get_public_wrp(identifier, service_identifier=None):
+    """GET /wrp/{identifier} and /wrp/{identifier}/services/{serviceIdentifier}: the Wallet Relying Party
+    (the lowest id when several have the identifier), with only that service if service_identifier is given.
+    None when there is no match (404)."""
+    filters = {"identifier": identifier}
+    if service_identifier is not None:
+        filters["serviceIdentifier"] = service_identifier
 
-            # srvDescription
-            if lang and content:
-                obj = {"lang": lang, "srvDescription": content}
-                if obj not in wrp["srvDescription"]:
-                    wrp["srvDescription"].append(obj)
+    wrps, _ = search_wrp_public(filters, limit=1)
+    return wrps[0] if wrps else None
 
-            # entitlements
-            if entitlement_val and entitlement_val not in wrp["entitlements"]:
-                wrp["entitlements"].append(entitlement_val)
+def wrp_identifier_exists(identifier):
+    """A Wallet Relying Party has the identifier (raw or semantic, see _identifier_sql)."""
+    sql, params = _identifier_sql(identifier)
+    with read_cursor() as cursor:
+        cursor.execute(f"SELECT 1 FROM wallet_relying_party wrp WHERE {sql} LIMIT 1", tuple(params))
+        return cursor.fetchone() is not None
 
-            # policy 
-            if policy_uri:
-                wrp["policyURI"] = policy_uri
+def check_intended_use(filters):
+    """GET /wrp/check-intended-use: an Intended Use matches every given filter (on the same Intended Use and
+    Credential) and its revokedAt does not show revocation at the time of the query (TS5 3.1.2).
 
-            # usesIntermediary
-            if uses_intermediary_id:
-                wrp["usesIntermediary"] = True
+    revoked_at is a date: revoked from that day on. Service status is not checked in this phase.
+    """
+    joins, conditions, params = _intended_use_sql(filters, privacy_policy=filters.get("policy"))
 
-            # providesAttestations
-            if attestation_format and attestation_format not in wrp["providesAttestations"]:
-                wrp["providesAttestations"].append(attestation_format)
+    query = [
+        "SELECT 1 FROM intended_use iu",
+        "JOIN wrp_intended_use wiu ON wiu.intended_use_id = iu.id",
+        "JOIN wallet_relying_party_service s ON s.id = wiu.wrp_service_id",
+        "JOIN wallet_relying_party wrp ON wrp.id = s.wallet_relying_party_id",
+        *joins,
+        "WHERE (iu.revoked_at IS NULL OR iu.revoked_at > CURDATE())",
+    ]
+    all_params = []
 
-        # cleanup
-        final = []
+    if filters.get("identifier") is not None:
+        sql, values = _identifier_sql(filters["identifier"])
+        query.append("AND " + sql)
+        all_params += values
 
-        for wrp in result.values():
+    if filters.get("serviceIdentifier") is not None:
+        query.append("AND s.service_identifier = %s")
+        all_params.append(filters["serviceIdentifier"])
 
-            if not wrp["entitlements"]:
-                wrp["entitlements"] = None
+    for condition in conditions:
+        query.append("AND " + condition)
+    all_params += params
 
-            if not wrp["providesAttestations"]:
-                wrp["providesAttestations"] = None
+    query.append("LIMIT 1")
 
-            final.append(wrp)
+    with read_cursor() as cursor:
+        cursor.execute("\n".join(query), tuple(all_params))
+        return cursor.fetchone() is not None
 
-        return final
+def get_public_wrps(wrp_ids, service_ids):
+    """TS5 WalletRelyingParty objects of wrp_ids, in that order, each with the services service_ids[wrp_id].
 
-    except pymysql.MySQLError as e:
-        logger.error(f"search_wrp_public error: {e}")
+    Built from the getters of /list_full_info, called once per owner of the page.
+    """
+    if not wrp_ids:
         return []
 
-    finally:
-        if connection:
-            cursor.close()
-            connection.close()
+    with read_cursor() as cursor:
+        cursor.execute(
+            "SELECT id, user_id FROM wallet_relying_party WHERE id IN (" + ", ".join(["%s"] * len(wrp_ids)) + ")",
+            tuple(wrp_ids)
+        )
+        owners = dict(cursor.fetchall())
 
-def get_wrp_by_identifier(identifier):
-    try:
-        connection = conn()
-        cursor = connection.cursor()
+    records_by_owner = {}
+    result = []
 
-        query = """
-            SELECT wrp.id
-            FROM wallet_relying_party wrp
+    for wrp_id in wrp_ids:
+        user_id = owners.get(wrp_id)
+        if user_id is None:
+            continue
+        if user_id not in records_by_owner:
+            records_by_owner[user_id] = _owner_records(user_id)
+        result.append(public_wrp(records_by_owner[user_id], wrp_id, service_ids.get(wrp_id, [])))
 
-            JOIN provider p ON p.id = wrp.provider_id
-            JOIN legal_entity le ON le.id = p.legal_entity_id
-            JOIN legal_entity_identifier lei ON lei.legal_entity_id = le.id
-            JOIN identifier i ON i.id = lei.identifier_id
+    return result
 
-            WHERE i.identifier = %s
-            ORDER BY wrp.id
-        """
+def _owner_records(user_id):
+    """The records of one user, from the getters of /list_full_info, by id.
 
-        cursor.execute(query, (identifier,))
-        row = cursor.fetchone()
+    Read with strict_reads: any database error raises DatabaseError (500). A getter that returns None could
+    not connect to the database.
+    """
+    getters = {
+        "legal_entities": (get_legal_entity, "legal_entity_id"),
+        "legal_persons": (get_legal_person, "legal_person_id"),
+        "providers": (get_provider, "provider_id"),
+        "wrps": (get_wrp, "wrp_id"),
+        "services": (get_wrp_service, "wrp_service_id"),
+        "intended_uses": (get_intended_use, "intended_use_id"),
+    }
 
-        if not row:
-            return None
+    records = {}
+    with strict_reads():
+        for name, (getter, key) in getters.items():
+            rows = getter(user_id)
+            if rows is None:
+                raise DatabaseError(f"{getter.__name__} could not connect to the database")
+            records[name] = {row[key]: row for row in rows}
+    return records
 
-        wrp_id = row[0]
+def _without_none(obj):
+    """TS5 optional attributes are left out instead of being null."""
+    return {key: value for key, value in obj.items() if value is not None}
 
-        # same projection as GET /wrp
-        return search_wrp_public(wrp_ids=[wrp_id])
+def public_policy(policy):
+    """TS2 Policy, without the internal id."""
+    return {"policyURI": policy["policyURI"], "type": policy["type"]}
 
-    except Exception as e:
-        logger.error(e)
-        return None
+def public_wrp(records, wrp_id, service_ids):
+    """TS5 2.1 WalletRelyingParty (with the Provider and LegalEntity attributes it inherits, TS5 2.2/2.3).
 
-def check_intended_use(
-    identifier,
-    claim_path=None,
-    credential_format=None,
-    credential_meta=None,
-    intended_use_identifier=None
-):
-    try:
-        connection = conn()
-        cursor = connection.cursor()
+    Left out in the open API (justified deviations): postalAddress (TS5 3.1.1 excludes the physical address)
+    and naturalPerson.dateOfBirth / placeOfBirth (personal data).
+    """
+    wrp = records["wrps"].get(wrp_id)
+    if wrp is None:
+        # The getters log and swallow database errors: a WRP found by the search must be there
+        raise DatabaseError(f"Wallet Relying Party {wrp_id} could not be read")
 
-        query = """
-            SELECT c.meta, cl.path
-            FROM wallet_relying_party wrp
+    provider = records["providers"].get(wrp["provider_id"]) or {}
+    legal_entity = records["legal_entities"].get(provider.get("legal_entity_id")) or {}
+    legal_person = records["legal_persons"].get(legal_entity.get("legal_person_id"))
+    natural_person = legal_entity.get("NaturalPerson")
 
-            JOIN provider p 
-                ON p.id = wrp.provider_id
-            JOIN legal_entity le 
-                ON le.id = p.legal_entity_id
-            JOIN legal_entity_identifier lei 
-                ON lei.legal_entity_id = le.id
-            JOIN identifier i 
-                ON i.id = lei.identifier_id
+    obj = {
+        "country": legal_entity.get("country"),
+        "email": legal_entity.get("email", []),
+        "identifier": [{"identifier": i["identifier"], "type": i["type"]} for i in legal_entity.get("identifier", [])],
+        "infoURI": legal_entity.get("infoURI", []),
+        "legalPerson": {
+            "legalName": legal_person["legal_names"],
+            "establishedByLaw": [
+                {"legislativeIdentifier": law["legislative_identifier"], "legalBasis": law["legal_basis"]}
+                for law in legal_person["laws"]
+            ],
+        } if legal_person else None,
+        "naturalPerson": _without_none({
+            "familyName": natural_person.get("familyName"),
+            "givenName": natural_person.get("givenName"),
+        }) if natural_person else None,
+        "phone": legal_entity.get("phone", []),
+        "policy": [public_policy(p) for p in provider.get("policy", [])],
+        "providerType": provider.get("provider_type"),
+        "x5c": provider.get("x5c", []),
+        "isPSB": wrp["isPSB"],
+        "supervisoryAuthority": wrp.get("SupervisoryAuthority"),
+        "tradeName": wrp["trade_name"],
+        "registryURI": wrp["registryURI"],
+        "createdAt": wrp["createdAt"],
+        "revokedAt": wrp["revokedAt"],
+        "services": [
+            public_service(records["services"][service_id], records["intended_uses"])
+            for service_id in service_ids
+            if service_id in records["services"]
+        ],
+    }
+    return _without_none(obj)
 
-            JOIN wallet_relying_party_service wrps
-                ON wrps.wallet_relying_party_id = wrp.id
-            JOIN wrp_intended_use wi 
-                ON wi.wrp_service_id = wrps.id
-            JOIN intended_use iu 
-                ON iu.id = wi.intended_use_id
+def public_service(service, intended_uses):
+    """TS5 2.4.1 WalletRelyingPartyService. supportURI is the first one (the OpenAPI has a single URI)."""
+    is_intermediary = service["wrp_service_isIntermediary"]
+    obj = {
+        "serviceTradeName": service["wrp_service_trade_name"],
+        "serviceIdentifier": service["wrp_service_identifier"],
+        "supportURI": service["supportURI"][0] if service["supportURI"] else None,
+        "email": service["email"] or None,
+        "phone": service["phone"] or None,
+        "srvDescription": service["srvDescription"],
+        "intendedUses": [
+            public_intended_use(intended_uses[ref["id"]])
+            for ref in service["intendedUses"]
+            if ref["id"] in intended_uses
+        ],
+        "entitlements": service["entitlements"],
+        "subEntitlements": service["subEntitlements"],
+        "providesAttestations": [
+            {"format": pa["format"], "type": pa["type"], "trustedAuthorities": pa["trustedAuthorities"]}
+            for pa in service["provides_attestations"]
+        ],
+        "issuerPolicies": [public_policy(p) for p in service["issuerPolicies"]],
+        "usesIntermediaries": service["usesIntermediaries"],
+        "isIntermediary": is_intermediary,
+        # Only present if isIntermediary equals TRUE (TS5 2.4.1)
+        "servedWRPServices": service["servedWRPServices"] if is_intermediary else None,
+        "status": service["status"],
+        "createdAt": service["createdAt"],
+        "suspendedAt": service["suspendedAt"],
+        "revokedAt": service["revokedAt"],
+    }
+    return _without_none(obj)
 
-            LEFT JOIN intended_use_credential iuc
-                ON iuc.intended_use_id = iu.id
-            LEFT JOIN credential c 
-                ON c.id = iuc.credential_id
-
-            LEFT JOIN claim cl 
-                ON cl.credential_id = c.id
-
-            WHERE i.identifier = %s
-        """
-
-        params = [identifier]
-
-        if intended_use_identifier:
-            query += " AND iu.intended_use_identifier = %s"
-            params.append(intended_use_identifier)
-
-        if credential_format:
-            query += " AND c.format = %s"
-            params.append(credential_format)
-
-        cursor.execute(query, tuple(params))
-
-        # meta and path are compared as JSON values, not as text (#55)
-        for meta, path in cursor.fetchall():
-            try:
-                if credential_meta is not None and deserialize_json(meta) != credential_meta:
-                    continue
-                if claim_path is not None and deserialize_json(path) != claim_path:
-                    continue
-            except ValueError as e:
-                logger.debug(f"check_intended_use: skipping row with undecodable meta/path: {e}")
-                continue
-            return True
-
-        return False
-
-    except Exception as e:
-        logger.error(e)
-        return False
+def public_intended_use(intended_use):
+    """TS5 2.4.2 IntendedUse. Credentials stored by old versions (#51) are returned as stored."""
+    return _without_none({
+        "purpose": intended_use["purpose"],
+        "privacyPolicy": [public_policy(p) for p in intended_use["privacyPolicy"]],
+        "intendedUseIdentifier": intended_use["intendedUseIdentifier"],
+        "createdAt": intended_use["createdAt"],
+        "revokedAt": intended_use["revokedAt"],
+        "credentials": [
+            {
+                "format": credential["format"],
+                "meta": deserialize_stored_json(credential["meta"], dict)[0],
+                "claims": [{"path": deserialize_stored_json(claim["path"], list)[0]} for claim in credential["claims"]],
+            }
+            for credential in intended_use["credentials"]
+        ],
+    })
 
 ## -access_certificate-insert 
 def insert_access_certificate(pkcs12_certificate, serial_number, subject, state, created_at, expires_at, wrp_id, user_id):

@@ -4234,288 +4234,360 @@ paths:
 
   /wrp:
     get:
-      summary: Search Wallet Relying Parties
-      description: |
-        Searches for Wallet Relying Party (WRP) objects matching the supplied
-        query parameters.
-
-        The Wallet Relying Party object follows the Wallet Relying Party
-        definition described in the TS5 specification.
-
-        The response is digitally signed using JWS (ES256). As defined in the
-        TS5 specification, the JWS payload contains an array of matching
-        `WalletRelyingParty` objects.
-
-        ### Query Parameters
-
-        | Parameter | Description |
-        |-----------|-------------|
-        | `identifier` | Wallet Relying Party identifier. |
-        | `legalname` | Legal name of the Wallet Relying Party. |
-        | `tradename` | Trade name of the Wallet Relying Party. |
-        | `policy` | Policy identifier associated with the Wallet Relying Party. |
-        | `entitlement` | Supported entitlement. |
-        | `providesattestation` | Provided Attestation identifier. |
-        | `intendeduseidentifier` | Intended Use identifier. |
-        | `isintermediary` | Indicates whether the Wallet Relying Party acts as an intermediary. |
-        | `usesintermediary` | Identifier of an intermediary Wallet Relying Party. |
       tags:
         - Public
+      summary: Search Wallet Relying Parties (TS5 1.6.1 §3.1.2)
+      description: |
+        Open read API of TS5 1.6.1 §3.1 (OpenAPI `ts5-openapi31-registrar-api.yml` v1.6.1). Returns the
+        matching Wallet Relying Parties as a compact JWS (`application/jwt`, ES256, `kid` in the header)
+        whose payload is a `SignedWRPArray`. Verify it with the key in `x-jku-url` (`GET /jwks.json`).
 
+        **Matching.** All given parameters must match (AND). Exact match unless stated otherwise.
+        Service layer filters (`serviceIdentifier`, `entitlement`, `providedAttestation`, `usesIntermediary`,
+        `isIntermediary`, the Intended Use filters, and `tradeName` / `policy` when they match a service)
+        must match **the same service**, and each Wallet Relying Party is returned with the matching services
+        only. Without service layer filters, all its services are returned. `tradeName` / `policy` matched
+        by the Wallet Relying Party itself return all its services, even if the value also matches only some
+        of them (the WRP match prevails). `services` is empty only for a Wallet Relying Party without any
+        registered service. The Intended Use filters
+        (`intendedUseIdentifier`, `credentialFormat`, `credentialMeta`, `claimPath`) must match the same
+        Intended Use, and the credential filters the same Credential. `status` and revocation are not filtered.
+
+        **No match**: 200 with an empty `data` array. **Invalid parameters**: 400, including unknown
+        parameters (the old names `legalname`, `tradename`, `providesattestation`, `intendeduseidentifier`,
+        `isintermediary` and `usesintermediary` are rejected), repeated or empty parameters.
+
+        **`+` in values** must be percent-encoded: `credentialFormat=dc%2Bsd-jwt`. An unencoded `+` is
+        decoded as a space (`dc sd-jwt`), as TS5 §3.1.2 notes.
+
+        **Limits** (TS5 §3.1.3): `limit` from 1 to 100, default 20. Rate limiting is expected at the gateway.
+
+        **Deviations (justified)**: `postalAddress` is not returned (TS5 §3.1.1 excludes the physical address),
+        nor `naturalPerson.dateOfBirth` / `placeOfBirth` (personal data in an open API). `supportURI` is the
+        first support URI registered for the service (the OpenAPI has a single URI).
       parameters:
-        - name: identifier
-          in: query
+        - in: query
+          name: identifier
           schema:
             type: string
-
-        - name: legalname
-          in: query
+          description: |
+            Wallet Relying Party identifier (exact). Accepts the registered `Identifier.identifier`
+            (`123456789`) or its semantic form, as in the certificates and in a ServiceReference:
+            prefix + country (`XG` for LEI) + `-` + identifier (`VATPT-123456789`, `LEIXG-5493001KJTIIGC8Y1R12`).
+            Prefixes: EOR, LEI, NTR (EUID), VAT, TIN, EXC. Any identifier of the Legal Entity matches.
+          examples:
+            raw:
+              value: "123456789"
+            semantic:
+              value: "VATPT-123456789"
+        - in: query
+          name: serviceIdentifier
           schema:
             type: string
-
-        - name: tradename
-          in: query
+          description: Service identifier (exact). Each Wallet Relying Party is returned with only that service.
+        - in: query
+          name: legalName
           schema:
             type: string
-
-        - name: policy
-          in: query
+          description: Legal name (case-insensitive substring; `%` and `_` are literal).
+        - in: query
+          name: tradeName
           schema:
             type: string
-
-        - name: entitlement
-          in: query
+          description: |
+            WRP `tradeName` or `serviceTradeName` (case-insensitive substring of either). Matched by the WRP:
+            all its services (also when some services match too); matched only by services: those services.
+        - in: query
+          name: policy
           schema:
             type: string
-
-        - name: providesattestation
-          in: query
+            format: uri
+          description: Policy URI (exact) of `Provider.policy`, `issuerPolicies` or `IntendedUse.privacyPolicy`.
+        - in: query
+          name: entitlement
           schema:
             type: string
-
-        - name: intendeduseidentifier
-          in: query
+            format: uri
+          description: Entitlement URI (exact) in `entitlements` or `subEntitlements`.
+        - in: query
+          name: providedAttestation
           schema:
             type: string
-
-        - name: isintermediary
-          in: query
+          description: Provided attestation `type` (exact).
+        - in: query
+          name: credentialMeta
           schema:
             type: string
-            enum: ["true", "false"]
-
-        - name: usesintermediary
-          in: query
+          description: A `vct` value of `meta.vct_values` or the `meta.doctype_value` of a requested credential (exact).
+          example: "urn:eudi:pid:1"
+        - in: query
+          name: credentialFormat
           schema:
             type: string
-
+          description: Format of a requested credential (exact). Percent-encode `+`.
+          example: "dc%2Bsd-jwt"
+        - in: query
+          name: claimPath
+          schema:
+            type: string
+          description: |
+            Claim path (exact), compared as JSON. A claim name (`IBAN`, i.e. `["IBAN"]`) or a JSON claims path
+            pointer (non-empty array of strings, non-negative integers or null; OpenID4VP 1.0 §7).
+          examples:
+            name:
+              value: "IBAN"
+            path:
+              value: '["address","street"]'
+        - in: query
+          name: usesIntermediary
+          schema:
+            type: string
+          description: '`serviceIdentifier` of a ServiceReference in `usesIntermediaries` (exact).'
+        - in: query
+          name: isIntermediary
+          schema:
+            type: boolean
+          description: '`true` or `false` (other values: 400). Services with `isIntermediary` equal to it.'
+        - in: query
+          name: intendedUseIdentifier
+          schema:
+            type: string
+          description: Registrar-assigned Intended Use identifier (exact).
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+          description: Page size (Wallet Relying Parties per page).
+        - in: query
+          name: cursor
+          schema:
+            type: string
+          description: |
+            `pagination.next_cursor` of the previous page. Opaque; valid only with the same filters (`limit`
+            may change), otherwise 400.
       responses:
         "200":
-          description: |
-            JWS (ES256) signed response.
-
-            The JWS payload contains an array of matching
-            `WalletRelyingParty` objects as defined in the TS5 specification.
-
-            Each `WalletRelyingParty` object in the payload has the form:
-
-                {
-                  "tradeName": "Client A",
-                  "srvDescription": [{"lang": "en", "srvDescription": "Client service"}],
-                  "entitlements": ["https://uri.etsi.org/19475/Entitlement/Service_Provider"],
-                  "providesAttestations": ["dc+sd-jwt"],
-                  "isIntermediary": false,
-                  "usesIntermediary": true,
-                  "policyURI": "https://example.com/policy"
-                }
-
-            Service-level data (descriptions, entitlements, provided attestations,
-            intermediaries) is aggregated over all the Wallet Relying Party Services
-            of the WRP; `isIntermediary` is `true` if any of its services is an
-            intermediary. `entitlements` / `providesAttestations` are `null` when empty;
-            `usesIntermediary` is `true` or `null`.
+          description: JWS (compact, ES256) whose payload is a `SignedWRPArray`.
+          headers:
+            x-jku-url:
+              $ref: "#/components/headers/XJkuUrl"
           content:
-            text/html:
+            application/jwt:
               schema:
                 type: string
-                example: "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9..."
+                format: JWS
+                description: "Payload: SignedWRPArray"
+              example: "eyJhbGciOiJFUzI1NiIsImtpZCI6Ii4uLiJ9.eyJpc3MiOiIuLi4ifQ.c2lnbmF0dXJl"
+        "400":
+          $ref: "#/components/responses/ReadApiBadRequest"
+        "500":
+          $ref: "#/components/responses/ReadApiServerError"
 
   /wrp/{identifier}:
     get:
-      summary: Get Wallet Relying Party by Identifier
-      description: |
-        Retrieves a Wallet Relying Party identified by the supplied identifier.
-
-        The returned Wallet Relying Party object follows the Wallet Relying Party
-        definition described in the TS5 specification.
-
-        As defined in the TS5 specification, the response is a signed JWT
-        containing the Wallet Relying Party object.
-
-        ### Path Parameters
-
-        | Parameter | Description |
-        |-----------|-------------|
-        | `identifier` | Unique identifier of the Wallet Relying Party. |
       tags:
         - Public
-
+      summary: Get Wallet Relying Party by identifier
+      description: |
+        The Wallet Relying Party with the identifier, with all its services, as a compact JWS whose payload is
+        a `SignedWRP`. If several Wallet Relying Parties have the identifier, the first one (lowest id).
+        The object is the same as in `GET /wrp`.
       parameters:
-        - name: identifier
-          in: path
+        - in: path
+          name: identifier
           required: true
           schema:
             type: string
-          example: "EU01-WRP-123"
-
+          description: Registered `Identifier.identifier` or its semantic form (see `GET /wrp` `identifier`).
+          examples:
+            raw:
+              value: "123456789"
+            semantic:
+              value: "VATPT-123456789"
       responses:
         "200":
-          description: |
-            JWS (ES256) signed response.
-
-            The JWS payload is an array with one `WalletRelyingParty` object: the
-            first Wallet Relying Party (lowest id) of the Legal Entity with this
-            identifier. The object is exactly the same as the corresponding item
-            returned by `GET /wrp` (same projection; see `GET /wrp`).
+          description: JWS (compact, ES256) whose payload is a `SignedWRP`.
+          headers:
+            x-jku-url:
+              $ref: "#/components/headers/XJkuUrl"
           content:
-            text/html:
+            application/jwt:
               schema:
                 type: string
-                example: "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9..."
-
+                format: JWS
+                description: "Payload: SignedWRP"
         "404":
-          description: WRP not found
+          description: No Wallet Relying Party has the identifier.
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  status:
-                    type: string
-                    example: error
-                  code:
-                    type: integer
-                    example: 404
-                  message:
-                    type: string
-                    example: WRP not found
+                $ref: "#/components/schemas/Error"
+              example:
+                status: error
+                code: 404
+                message: Wallet Relying Party not found.
+        "500":
+          $ref: "#/components/responses/ReadApiServerError"
+
+  /wrp/{identifier}/services/{serviceIdentifier}:
+    get:
+      tags:
+        - Public
+      summary: Get Wallet Relying Party isolated to one service
+      description: |
+        The Wallet Relying Party with the identifier, with only the service `serviceIdentifier`, as a compact
+        JWS whose payload is a `SignedWRP`. A ServiceReference (`identifier`, `serviceIdentifier`) of
+        `usesIntermediaries` / `servedWRPServices` can be followed with this route.
+      parameters:
+        - in: path
+          name: identifier
+          required: true
+          schema:
+            type: string
+          description: Registered `Identifier.identifier` or its semantic form (see `GET /wrp` `identifier`).
+          example: "LEIXG-5493001KJTIIGC8Y1R12"
+        - in: path
+          name: serviceIdentifier
+          required: true
+          schema:
+            type: string
+          example: "svc-int"
+      responses:
+        "200":
+          description: JWS (compact, ES256) whose payload is a `SignedWRP` with a single service.
+          headers:
+            x-jku-url:
+              $ref: "#/components/headers/XJkuUrl"
+          content:
+            application/jwt:
+              schema:
+                type: string
+                format: JWS
+                description: "Payload: SignedWRP"
+        "404":
+          description: No Wallet Relying Party has the identifier, or it has no such service.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                status: error
+                code: 404
+                message: Wallet Relying Party or Wallet Relying Party Service not found.
+        "500":
+          $ref: "#/components/responses/ReadApiServerError"
 
   /wrp/check-intended-use:
     get:
       tags:
         - Public
-      summary: Check Intended Use
+      summary: Check an Intended Use (TS5 1.6.1 §3.1.2)
       description: |
-        Verifies whether a given combination of Wallet Relying Party identifier,
-        Intended Use, Credential and Claim is registered.
+        `isRegistered` is true when a registered Intended Use matches every given parameter and its
+        `revokedAt` does not show revocation at the time of the query (`revokedAt` is a date: revoked from
+        that day on). All parameters are optional. The Intended Use filters must match the same Intended Use,
+        and `credentialFormat` / `credentialMeta` / `claimPath` the same Credential. Service `status` is not
+        checked yet.
 
-        This endpoint follows the Intended Use verification procedure defined in
-        the TS5 specification.
-
-        The response is digitally signed using JWS (ES256). As defined in the
-        TS5 specification, the JWS payload contains a boolean value (`true` or
-        `false`) indicating whether the supplied combination exists.
-
-        ### Query Parameters
-
-        | Parameter | Description |
-        |-----------|-------------|
-        | `identifier` | Wallet Relying Party identifier. |
-        | `claim_path` | DCQL claims path pointer of the claim to verify, as a JSON array (strings, non-negative integers or null). |
-        | `credential_format` | Credential format as defined in TS5. |
-        | `credential_meta` | Credential metadata associated with the credential. |
-        | `intended_use_identifier` | Intended Use identifier to verify. |
-
+        Same parameter rules as `GET /wrp` (unknown, repeated or empty parameters: 400; the old names
+        `claim_path`, `credential_format`, `credential_meta` and `intended_use_identifier` are rejected;
+        percent-encode `+`).
       parameters:
         - in: query
           name: identifier
-          required: true
-          description: Identifier of the WRP
           schema:
             type: string
-
+          description: Wallet Relying Party identifier, raw or semantic (see `GET /wrp`). Not registered → 404.
         - in: query
-          name: claim_path
-          description: |
-            Path of the claim, as a non-empty JSON array whose elements are strings, non-negative
-            integers or null (DCQL claims path pointer, OpenID4VP 1.0, §7). Compared as a JSON value,
-            not as text.
+          name: serviceIdentifier
           schema:
             type: string
-          examples:
-            name:
-              value: '["given_name"]'
-            allElements:
-              value: '["nationalities", null]'
-
+          description: Service identifier (exact).
         - in: query
-          name: credential_format
-          description: Format of the credential
+          name: intendedUseIdentifier
           schema:
             type: string
-
+          description: Intended Use identifier (exact).
         - in: query
-          name: credential_meta
-          description: Metadata of the credential, as a JSON object. Compared as a JSON value, so whitespace and key order do not matter.
+          name: credentialFormat
           schema:
             type: string
-          example: '{"vct_values":["urn:eudi:pid:1"]}'
-
+          description: Credential format (exact). Percent-encode `+` (`dc%2Bsd-jwt`).
         - in: query
-          name: intended_use_identifier
-          description: Intended use identifier
+          name: claimPath
           schema:
             type: string
-
+          description: Claim name or JSON claims path pointer (see `GET /wrp`).
+        - in: query
+          name: credentialMeta
+          schema:
+            type: string
+          description: A `vct` value or the `doctype_value` of the credential meta (exact).
+        - in: query
+          name: policy
+          schema:
+            type: string
+            format: uri
+          description: '`IntendedUse.privacyPolicy` URI (exact).'
       responses:
         "200":
-          description: |
-            JWS (ES256) signed boolean response.
-
-            The JWS payload contains either `true` or `false`, indicating whether
-            the supplied Wallet Relying Party identifier, Intended Use, Credential
-            and Claim combination exists, as defined in the TS5 specification.
+          description: JWS (compact, ES256) whose payload is a `SignedIntendedUseCheckResult`.
+          headers:
+            x-jku-url:
+              $ref: "#/components/headers/XJkuUrl"
           content:
-            text/html:
+            application/jwt:
               schema:
                 type: string
-                example: "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9..."
-
+                format: JWS
+                description: "Payload: SignedIntendedUseCheckResult"
         "400":
-          description: |
-            Missing required fields, or `claim_path` / `credential_meta` is not valid
-            JSON of the expected type (a non-empty array of strings, non-negative integers
-            or nulls / an object).
+          $ref: "#/components/responses/ReadApiBadRequest"
+        "404":
+          description: The identifier is not registered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                status: error
+                code: 404
+                message: Wallet Relying Party identifier not registered.
+        "500":
+          $ref: "#/components/responses/ReadApiServerError"
+
+  /jwks.json:
+    get:
+      tags:
+        - Public
+      summary: Key of the read API responses
+      description: |
+        JWK Set with the public key (ES256) that signs the read API responses; it is the `x-jku-url` of
+        those responses and its `kid` (JWK thumbprint, RFC 7638) is in their JWS header.
+      responses:
+        "200":
+          description: JWK Set.
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  status:
-                    type: string
-                    example: error
-                  message:
-                    type: string
-                    example: Missing required fields.
-                  details:
-                    type: string
-                    example: identifier
-              examples:
-                invalid_claim_path:
-                  summary: Invalid claim_path
-                  value:
-                    status: error
-                    code: 400
-                    message: Invalid 'claim_path'. Expected a non-empty JSON array of strings, non-negative integers or nulls.
-                invalid_credential_meta:
-                  summary: Invalid credential_meta
-                  value:
-                    status: error
-                    code: 400
-                    message: Invalid 'credential_meta'. Expected a JSON object.
-
-        "500":
-          description: Internal server error
+                  keys:
+                    type: array
+                    items:
+                      type: object
+              example:
+                keys:
+                  - kty: EC
+                    crv: P-256
+                    kid: "yMEU5_HX5sdi4SAirVBIdk_iW3CGVbnCBoK7S5k6E64"
+                    x: "w9-6gXjRGrj0NKSjZ0-_p36kHLf1FKIhatJ7m_z-Kd4"
+                    y: "EHY_K8kEIomRmxVR3nQ9b10s1Eh1FcvmJEGXQp0cvlg"
+                    use: sig
+                    alg: ES256
 
 components:
   schemas:
@@ -4677,7 +4749,7 @@ components:
 
     TrustAuthority:
       type: object
-      description: TS11 4.3.3 TrustAuthority.
+      description: TrustAuthority (TS5 OpenAPI v1.6.1, from TS11 4.3.3).
       required:
         - frameworkType
         - value
@@ -4691,9 +4763,297 @@ components:
             aki: base64url-encoded Authority Key Identifier; etsi_tl: Trusted List identifier (URI);
             openid_federation: Entity Identifier.
           example: "https://example.com/lotl.xml"
-        isLoTE:
+        isLOTE:
           type: boolean
-          description: Only with `etsi_tl` (400 otherwise); true when the list is a LoTE (ETSI TS 119 602).
+          description: |
+            Only with `etsi_tl` (400 otherwise); true when the list is a LoTE (ETSI TS 119 602).
+            Named `isLOTE` as in the TS5 OpenAPI v1.6.1 and JSON data model (TS11 4.3.3 names it `isLoTE`).
+
+    Policy:
+      type: object
+      properties:
+        policyURI:
+          type: string
+          format: uri
+        type:
+          type: string
+
+    MultiLangString:
+      type: object
+      properties:
+        lang:
+          type: string
+        content:
+          type: string
+
+    PublicIntendedUse:
+      type: object
+      description: TS5 2.4.2 IntendedUse in the read API. Optional attributes without a value are left out.
+      properties:
+        purpose:
+          type: array
+          items:
+            $ref: "#/components/schemas/MultiLangString"
+        privacyPolicy:
+          type: array
+          items:
+            $ref: "#/components/schemas/Policy"
+        intendedUseIdentifier:
+          type: string
+        createdAt:
+          type: string
+          example: "2026-01-10"
+        revokedAt:
+          type: string
+          example: "2027-01-10"
+        credentials:
+          type: array
+          items:
+            type: object
+            properties:
+              format:
+                type: string
+              meta:
+                type: object
+                description: |
+                  Known limitation: credentials stored by old versions (legacy rows: meta not an object, path not
+                  an array) are returned as stored and do not conform to the TS5 schema, until the old rows are
+                  migrated.
+              claims:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    path:
+                      type: array
+                      items: {}
+
+    PublicWalletRelyingPartyService:
+      type: object
+      description: |
+        TS5 2.4.1 WalletRelyingPartyService in the read API. `supportURI` is the first support URI registered.
+        `servedWRPServices` only when `isIntermediary` is true. Optional attributes without a value are left out.
+      properties:
+        serviceTradeName:
+          type: string
+        serviceIdentifier:
+          type: string
+        supportURI:
+          type: string
+          format: uri
+        email:
+          type: string
+        phone:
+          type: string
+        srvDescription:
+          type: array
+          items:
+            $ref: "#/components/schemas/MultiLangString"
+        intendedUses:
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicIntendedUse"
+        entitlements:
+          type: array
+          items:
+            type: string
+        subEntitlements:
+          type: array
+          items:
+            type: string
+        providesAttestations:
+          type: array
+          items:
+            type: object
+            properties:
+              format:
+                type: string
+              type:
+                type: string
+              trustedAuthorities:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrustAuthority"
+        issuerPolicies:
+          type: array
+          items:
+            $ref: "#/components/schemas/Policy"
+        usesIntermediaries:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServiceReference"
+        isIntermediary:
+          type: boolean
+        servedWRPServices:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServiceReference"
+        status:
+          type: string
+          enum: [active, suspended, revoked]
+        createdAt:
+          type: string
+        suspendedAt:
+          type: string
+        revokedAt:
+          type: string
+
+    PublicWalletRelyingParty:
+      type: object
+      description: |
+        TS5 2.1 WalletRelyingParty with the Provider and LegalEntity attributes it inherits (TS5 2.2, 2.3;
+        LegalPerson as fixed by errata #244). Not returned (justified deviations): `postalAddress` (TS5 3.1.1)
+        and `naturalPerson.dateOfBirth` / `placeOfBirth` (personal data). Optional attributes without a value
+        are left out; there are no internal ids.
+      properties:
+        country:
+          type: string
+        email:
+          type: array
+          items:
+            type: string
+        identifier:
+          type: array
+          items:
+            type: object
+            properties:
+              identifier:
+                type: string
+              type:
+                type: string
+        infoURI:
+          type: array
+          items:
+            type: string
+        legalPerson:
+          type: object
+          properties:
+            legalName:
+              type: array
+              items:
+                type: string
+            establishedByLaw:
+              type: array
+              items:
+                type: object
+                properties:
+                  legislativeIdentifier:
+                    type: string
+                  legalBasis:
+                    type: array
+                    items:
+                      type: string
+        naturalPerson:
+          type: object
+          properties:
+            familyName:
+              type: string
+            givenName:
+              type: string
+        phone:
+          type: array
+          items:
+            type: string
+        policy:
+          type: array
+          items:
+            $ref: "#/components/schemas/Policy"
+        providerType:
+          type: string
+        x5c:
+          type: array
+          items:
+            type: string
+        isPSB:
+          type: boolean
+        supervisoryAuthority:
+          type: object
+          properties:
+            name:
+              type: string
+            country:
+              type: string
+            email:
+              type: array
+              items:
+                type: string
+            phone:
+              type: array
+              items:
+                type: string
+            formURI:
+              type: array
+              items:
+                type: string
+        tradeName:
+          type: string
+        registryURI:
+          type: string
+          format: uri
+        createdAt:
+          type: string
+        revokedAt:
+          type: string
+        services:
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicWalletRelyingPartyService"
+
+    SignedWRP:
+      type: object
+      description: Payload of the JWS of `GET /wrp/{identifier}` and `/wrp/{identifier}/services/{serviceIdentifier}`.
+      required: [iss, iat, data]
+      properties:
+        iss:
+          type: string
+          description: Identifier of the Registry (SERVICE_URL).
+        iat:
+          type: integer
+          format: int64
+        data:
+          $ref: "#/components/schemas/PublicWalletRelyingParty"
+
+    SignedWRPArray:
+      type: object
+      description: Payload of the JWS of `GET /wrp`.
+      required: [iss, iat, data, pagination]
+      properties:
+        iss:
+          type: string
+        iat:
+          type: integer
+          format: int64
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/PublicWalletRelyingParty"
+        pagination:
+          type: object
+          properties:
+            next_cursor:
+              type: string
+              description: Only when has_next_page is true.
+            has_next_page:
+              type: boolean
+
+    SignedIntendedUseCheckResult:
+      type: object
+      description: Payload of the JWS of `GET /wrp/check-intended-use`.
+      required: [iss, iat, data]
+      properties:
+        iss:
+          type: string
+        iat:
+          type: integer
+          format: int64
+        data:
+          type: object
+          properties:
+            isRegistered:
+              type: boolean
+            details:
+              type: string
+              example: "A matching intended use is registered and not revoked."
 
     FullInfoWalletRelyingParty:
       type: object
@@ -4854,7 +5214,55 @@ components:
               identifier:
                 type: string
 
+  headers:
+    XJkuUrl:
+      description: URL of the JWK Set with the key that signed the response (`GET /jwks.json`).
+      schema:
+        type: string
+        format: uri
+      example: "https://registry.serviceproviders.eudiw.dev/jwks.json"
+
   responses:
+    ReadApiBadRequest:
+      description: Invalid query parameters (unknown, repeated, empty, or invalid value).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          examples:
+            unknown_parameter:
+              value:
+                status: error
+                code: 400
+                message: "Unknown query parameter(s): legalname. Accepted: identifier, serviceIdentifier, legalName, tradeName, policy, entitlement, providedAttestation, credentialMeta, credentialFormat, claimPath, usesIntermediary, isIntermediary, intendedUseIdentifier, limit, cursor."
+            is_intermediary:
+              value:
+                status: error
+                code: 400
+                message: "Invalid 'isIntermediary'. Expected true or false."
+            limit:
+              value:
+                status: error
+                code: 400
+                message: "Invalid 'limit'. Expected an integer from 1 to 100."
+            cursor:
+              value:
+                status: error
+                code: 400
+                message: "Invalid 'cursor'. Use the next_cursor of a previous response with the same filters."
+            claim_path:
+              value:
+                status: error
+                code: 400
+                message: "Invalid 'claimPath'. Expected a claim name or a non-empty JSON array of strings, non-negative integers or nulls."
+
+    ReadApiServerError:
+      description: Database error (not reported as an empty result).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
     CreateBadRequest:
       description: >
         Invalid or missing JSON body, missing required fields, wrong field types,

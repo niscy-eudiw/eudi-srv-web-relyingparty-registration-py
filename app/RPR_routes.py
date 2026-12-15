@@ -22,6 +22,7 @@ This rpr_routes.py file is the blueprint of the Web RelyingParty Registration se
 import ast
 import base64
 import binascii
+import hashlib
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import io
@@ -29,6 +30,7 @@ import json
 import os
 import re
 import time
+from urllib.parse import urlparse
 from uuid import uuid4
 import uuid
 import cbor2
@@ -45,6 +47,7 @@ from flask import (
     session,
     url_for,
     jsonify,
+    Response,
 )
 import segno
 import requests
@@ -1961,7 +1964,7 @@ def create_provided_attestation():
 
                 for authority in trusted_authorities:
                     db.insert_provided_attestation_trusted_authority(
-                        provided_attestation_id, authority["frameworkType"], authority["value"], authority["isLoTE"],
+                        provided_attestation_id, authority["frameworkType"], authority["value"], authority["isLOTE"],
                         cursor=cursor
                     )
     except db.DatabaseError as e:
@@ -2127,9 +2130,10 @@ def validate_service_references(refs, field):
     return None, normalized
 
 def validate_trusted_authorities(trusted_authorities):
-    """Validates an array of TS11 4.3.3 TrustAuthority objects (frameworkType, value, isLoTE).
+    """Validates an array of TrustAuthority objects (frameworkType, value, isLOTE): TS5 OpenAPI v1.6.1, from
+    TS11 4.3.3, where it is named isLoTE; the TS5 API name is used.
 
-    Returns (error, normalized). isLoTE is None unless frameworkType is etsi_tl.
+    Returns (error, normalized). isLOTE is None unless frameworkType is etsi_tl.
     """
     if not is_list_of(trusted_authorities, lambda value: isinstance(value, dict)):
         return error_invalid("trustedAuthorities must be an array of objects."), None
@@ -2149,17 +2153,17 @@ def validate_trusted_authorities(trusted_authorities):
         if not is_non_blank_str(authority["value"]):
             return error_invalid("trustedAuthorities.value must be a non-empty string."), None
 
-        is_lote = authority.get("isLoTE")
+        is_lote = authority.get("isLOTE")
         if is_lote is not None:
             if not isinstance(is_lote, bool):
-                return error_invalid("trustedAuthorities.isLoTE must be a boolean."), None
-            # TS11 4.3.3: isLoTE SHALL NOT be used with the other framework types
+                return error_invalid("trustedAuthorities.isLOTE must be a boolean."), None
+            # TS11 4.3.3: isLOTE (TS11 isLoTE) SHALL NOT be used with the other framework types
             if framework_type != db.TRUST_FRAMEWORK_TYPE_LOTE:
                 return error_invalid(
-                    f"trustedAuthorities.isLoTE can only be used with frameworkType '{db.TRUST_FRAMEWORK_TYPE_LOTE}'."
+                    f"trustedAuthorities.isLOTE can only be used with frameworkType '{db.TRUST_FRAMEWORK_TYPE_LOTE}'."
                 ), None
 
-        normalized.append({"frameworkType": framework_type, "value": authority["value"].strip(), "isLoTE": is_lote})
+        normalized.append({"frameworkType": framework_type, "value": authority["value"].strip(), "isLOTE": is_lote})
 
     return None, normalized
 
@@ -2977,119 +2981,215 @@ def list_full_info():
 
     return list_response("Info retrieved successfully.", result, "data")
 
+# --- Public read API (TS5 1.6.1 §3.1, OpenAPI ts5-openapi31-registrar-api.yml v1.6.1) -------------
+
+PUBLIC_LIMIT_DEFAULT = 20
+# TS5 3.1.3: the Registrar publishes the limits it has configured (documented in the swagger)
+PUBLIC_LIMIT_MAX = 100
+
+WRP_QUERY_PARAMS = (
+    "identifier", "serviceIdentifier", "legalName", "tradeName", "policy", "entitlement",
+    "providedAttestation", "credentialMeta", "credentialFormat", "claimPath", "usesIntermediary",
+    "isIntermediary", "intendedUseIdentifier", "limit", "cursor",
+)
+CHECK_INTENDED_USE_QUERY_PARAMS = (
+    "identifier", "serviceIdentifier", "intendedUseIdentifier", "credentialFormat", "claimPath",
+    "credentialMeta", "policy",
+)
+
+def is_absolute_uri(value):
+    """A URI with a scheme (format: uri), e.g. https://example.com/policy or urn:example."""
+    parsed = urlparse(value)
+    return bool(parsed.scheme) and bool(parsed.netloc or parsed.path) and not any(c.isspace() for c in value)
+
+def parse_claim_path_param(value):
+    """claimPath: a JSON claims path pointer (["address", "street"]) or a single claim name
+    (claimPath=IBAN is ["IBAN"], the TS5 3.1.2 example). None when invalid."""
+    if value.startswith("["):
+        try:
+            path = json.loads(value)
+        except ValueError:
+            return None
+        return path if db.is_claim_path(path) else None
+    return [value]
+
+def identifier_lookup(value):
+    """identifier of the read API: the Identifier.identifier as registered (123456789) or its semantic form
+    (VATPT-123456789, the ServiceReference identifier of TS5 2.4.14), see models._identifier_sql."""
+    return {"value": value, "semantic": parse_semantic_identifier(value)}
+
+def parse_public_query(args, allowed):
+    """Validates the query parameters of a read API method. Returns (error, filters).
+
+    400 for unknown, repeated or empty parameters (old names such as legalname are not accepted, so that they
+    are not silently ignored), isIntermediary other than true/false, limit outside 1..PUBLIC_LIMIT_MAX,
+    policy / entitlement that are not URIs and invalid claimPath.
+    """
+    unknown = sorted(name for name in args if name not in allowed)
+    if unknown:
+        return error_invalid(
+            f"Unknown query parameter(s): {', '.join(unknown)}. Accepted: {', '.join(allowed)}."
+        ), None
+
+    filters = {}
+    for name in args:
+        values = args.getlist(name)
+        if len(values) > 1:
+            return error_invalid(f"Query parameter '{name}' must be given once."), None
+        if not values[0].strip():
+            return error_invalid(f"Query parameter '{name}' must not be empty."), None
+        filters[name] = values[0]
+
+    if "isIntermediary" in filters:
+        if filters["isIntermediary"] not in ("true", "false"):
+            return error_invalid("Invalid 'isIntermediary'. Expected true or false."), None
+        filters["isIntermediary"] = filters["isIntermediary"] == "true"
+
+    if "limit" in filters:
+        limit = filters["limit"]
+        if not re.fullmatch(r"[0-9]+", limit) or not 1 <= int(limit) <= PUBLIC_LIMIT_MAX:
+            return error_invalid(f"Invalid 'limit'. Expected an integer from 1 to {PUBLIC_LIMIT_MAX}."), None
+        filters["limit"] = int(limit)
+
+    for name in ("policy", "entitlement"):
+        if name in filters and not is_absolute_uri(filters[name]):
+            return error_invalid(f"Invalid '{name}'. Expected a URI."), None
+
+    if "claimPath" in filters:
+        path = parse_claim_path_param(filters["claimPath"])
+        if path is None:
+            return error_invalid(
+                "Invalid 'claimPath'. Expected a claim name or a non-empty JSON array of strings, "
+                "non-negative integers or nulls."
+            ), None
+        filters["claimPath"] = path
+
+    if "identifier" in filters:
+        filters["identifier"] = identifier_lookup(filters["identifier"])
+
+    return None, filters
+
+def query_fingerprint(filters):
+    """Binds a cursor to the filters it was issued for."""
+    return hashlib.sha256(json.dumps(filters, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+def encode_cursor(after, fingerprint):
+    """Opaque cursor: base64url of {"v": 1, "after": <last Wallet Relying Party id>, "f": <filters>}."""
+    raw = json.dumps({"v": 1, "after": after, "f": fingerprint}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+def decode_cursor(cursor, fingerprint):
+    """The id to continue after; None when the cursor is invalid or was issued for other filters."""
+    try:
+        data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+    except (ValueError, binascii.Error):
+        return None
+
+    if not isinstance(data, dict) or data.get("v") != 1 or data.get("f") != fingerprint:
+        return None
+
+    after = data.get("after")
+    if not isinstance(after, int) or isinstance(after, bool) or after < 0:
+        return None
+    return after
+
+def public_signing_key():
+    """The key that signs the read API responses (WRPRC_PRIVATE_KEY); kid is its JWK thumbprint (RFC 7638)."""
+    key = ECKey(priv_key=import_private_ec_key_from_file(cfgserv.wrprc_privateKey))
+    key.add_kid()
+    return key
+
+def jwks_url():
+    return cfgserv.service_url.rstrip("/") + "/jwks.json"
+
+def signed_response(data, **extra):
+    """200 with the compact JWS (application/jwt) of {iss, iat, data, ...extra}: the OpenAPI SignedWRP,
+    SignedWRPArray and SignedIntendedUseCheckResult. kid in the JWS header, the JWKS in x-jku-url."""
+    payload = {"iss": cfgserv.service_url, "iat": int(time.time()), "data": data, **extra}
+    token = JWS(json.dumps(payload), alg="ES256").sign_compact([public_signing_key()])
+    return Response(token, status=200, mimetype="application/jwt", headers={"x-jku-url": jwks_url()})
+
+@rpr.route('/jwks.json', methods=['GET'])
+def jwks():
+    """The public key of the read API responses (x-jku-url)."""
+    jwk = public_signing_key().serialize(private=False)
+    jwk.update({"use": "sig", "alg": "ES256"})
+    return jsonify({"keys": [jwk]})
+
 @rpr.route('/wrp', methods=['GET'])
 def search_wrp_public():
+    error, filters = parse_public_query(request.args, WRP_QUERY_PARAMS)
+    if error:
+        return error
 
-    identifier = request.args.get("identifier")
-    legalname = request.args.get("legalname")
-    tradename = request.args.get("tradename")
-    policy = request.args.get("policy")
-    entitlement = request.args.get("entitlement")
-    providesattestation = request.args.get("providesattestation")
-    intendeduseidentifier = request.args.get("intendeduseidentifier")
-    isintermediary = request.args.get("isintermediary")
-    usesintermediary = request.args.get("usesintermediary")
+    limit = filters.pop("limit", PUBLIC_LIMIT_DEFAULT)
+    cursor = filters.pop("cursor", None)
+    fingerprint = query_fingerprint(filters)
 
-    if isintermediary is not None:
-        if isintermediary.lower() == "true":
-            isintermediary = 1
-        elif isintermediary.lower() == "false":
-            isintermediary = 0
-        else:
-            isintermediary = None 
+    after = 0
+    if cursor is not None:
+        after = decode_cursor(cursor, fingerprint)
+        if after is None:
+            return error_invalid("Invalid 'cursor'. Use the next_cursor of a previous response with the same filters.")
 
-    result = db.search_wrp_public(
-        identifier=identifier,
-        legalname=legalname,
-        tradename=tradename,
-        policy=policy,
-        entitlement=entitlement,
-        providesattestation=providesattestation,
-        intendeduseidentifier=intendeduseidentifier,
-        isintermediary=isintermediary,
-        usesintermediary=usesintermediary
-    )
-    
-    final_result= json.dumps(result)
+    try:
+        wrps, next_after = db.search_wrp_public(filters, limit, after)
+    except db.DatabaseError:
+        return error_server()
 
-    key = import_private_ec_key_from_file(cfgserv.wrprc_privateKey)
-    ec_key = ECKey(priv_key=key)
+    pagination = {"has_next_page": next_after is not None}
+    if next_after is not None:
+        pagination["next_cursor"] = encode_cursor(next_after, fingerprint)
 
-    jws = JWS(final_result, alg="ES256")
-
-    signed_jws = jws.sign_json([ec_key])
-
-    return signed_jws
+    return signed_response(wrps, pagination=pagination)
 
 
 @rpr.route('/wrp/<identifier>', methods=['GET'])
 def get_wrp_by_identifier(identifier):
+    try:
+        wrp = db.get_public_wrp(identifier_lookup(identifier))
+    except db.DatabaseError:
+        return error_server()
 
-    wrp = db.get_wrp_by_identifier(identifier)
+    if wrp is None:
+        return error_invalid("Wallet Relying Party not found.", code=404)
 
-    if not wrp:
-        return error_invalid("Wallet Relying Party not found")
+    return signed_response(wrp)
 
-    key = import_private_ec_key_from_file(cfgserv.wrprc_privateKey)
-    ec_key = ECKey(priv_key=key)
 
-    jws = JWS(json.dumps(wrp), alg="ES256")
+@rpr.route('/wrp/<identifier>/services/<serviceIdentifier>', methods=['GET'])
+def get_wrp_service_by_identifier(identifier, serviceIdentifier):
+    try:
+        wrp = db.get_public_wrp(identifier_lookup(identifier), serviceIdentifier)
+    except db.DatabaseError:
+        return error_server()
 
-    signed_jws = jws.sign_json([ec_key])
+    if wrp is None:
+        return error_invalid("Wallet Relying Party or Wallet Relying Party Service not found.", code=404)
 
-    return signed_jws
+    return signed_response(wrp)
+
 
 @rpr.route('/wrp/check-intended-use', methods=['GET'])
 def check_intended_use():
+    error, filters = parse_public_query(request.args, CHECK_INTENDED_USE_QUERY_PARAMS)
+    if error:
+        return error
 
-    identifier = request.args.get("identifier")
-    claim_path = request.args.get("claim_path")
-    credential_format = request.args.get("credential_format")
-    credential_meta = request.args.get("credential_meta")
-    intended_use_identifier = request.args.get("intended_use_identifier")
+    try:
+        if "identifier" in filters and not db.wrp_identifier_exists(filters["identifier"]):
+            return error_invalid("Wallet Relying Party identifier not registered.", code=404)
 
-    if not identifier:
-        return error_response("Missing required fields.", "identifier")
+        is_registered = db.check_intended_use(filters)
+    except db.DatabaseError:
+        return error_server()
 
-    # claim_path and credential_meta are compared as JSON values, not as text (#55)
-    if claim_path:
-        try:
-            claim_path = json.loads(claim_path)
-        except ValueError:
-            claim_path = None
-        if not db.is_claim_path(claim_path):
-            return error_invalid(
-                "Invalid 'claim_path'. Expected a non-empty JSON array of strings, non-negative integers or nulls."
-            )
-    else:
-        claim_path = None
-
-    if credential_meta:
-        try:
-            credential_meta = json.loads(credential_meta)
-        except ValueError:
-            credential_meta = None
-        if not isinstance(credential_meta, dict):
-            return error_invalid("Invalid 'credential_meta'. Expected a JSON object.")
-    else:
-        credential_meta = None
-
-    exists = db.check_intended_use(
-        identifier,
-        claim_path,
-        credential_format,
-        credential_meta,
-        intended_use_identifier
+    details = (
+        "A matching intended use is registered and not revoked."
+        if is_registered else
+        "No matching intended use is registered, or it is revoked."
     )
-    
-    key = import_private_ec_key_from_file(cfgserv.wrprc_privateKey)
-    ec_key = ECKey(priv_key=key)
-
-    jws = JWS(json.dumps(exists), alg="ES256")
-
-    signed_jws = jws.sign_json([ec_key])
-
-    return signed_jws
+    return signed_response({"isRegistered": is_registered, "details": details})
 
 # @rpr.route("/static/swagger.json")
 # def swagger_static():
@@ -3575,21 +3675,48 @@ def select_privacy_policy(intended_use_id, policies):
     return policies[0]["policyURI"]
 
 
+# LEI identifiers have no country: XG (ETSI EN 319 412-1)
+LEI_COUNTRY_CODE = "XG"
+
+SEMANTIC_IDENTIFIER = re.compile(r"([A-Z]{3})([A-Z]{2})-(.+)", re.DOTALL)
+
+
+def semantic_identifier(identifier_type, country, value):
+    """<prefix><country, or XG for LEI>-<value>: the organizationIdentifier of the certificates, the WRPRC sub
+    and the ServiceReference identifier (TS5 2.4.14). None when the identifier type has no prefix."""
+    prefix = TYPE_IDENTIFIER_PREFIX.get(identifier_type)
+    if prefix is None:
+        return None
+    return f"{prefix}{LEI_COUNTRY_CODE if prefix == 'LEI' else country}-{value}"
+
+
+def parse_semantic_identifier(value):
+    """The (type, country or None for LEI, identifier) whose semantic_identifier is value; [] if none."""
+    match = SEMANTIC_IDENTIFIER.fullmatch(value)
+    if not match:
+        return []
+
+    prefix, country, identifier = match.groups()
+    return [
+        (identifier_type, None if prefix == "LEI" else country, identifier)
+        for identifier_type, type_prefix in TYPE_IDENTIFIER_PREFIX.items()
+        if type_prefix == prefix and semantic_identifier(identifier_type, country, identifier) == value
+    ]
+
+
 def entity_sub(legal_entity, label):
     identifier = require_first(
         legal_entity.get("identifier"),
         f"{label} has no identifier; an identifier is required to issue a registration certificate."
     )
 
-    prefix = TYPE_IDENTIFIER_PREFIX.get(identifier.get("type"))
-    if prefix is None:
+    sub = semantic_identifier(identifier.get("type"), legal_entity.get("country"), identifier["identifier"])
+    if sub is None:
         raise CertificateIssueError(error_invalid(
             f"{label} identifier type '{identifier.get('type')}' is not supported in registration certificates."
         ))
 
-    country_code = "XG" if prefix == "LEI" else legal_entity.get("country")
-
-    return f"{prefix}{country_code}-{identifier['identifier']}"
+    return sub
 
 
 def load_intermediary(intermediary_id, wrp_service_id):
