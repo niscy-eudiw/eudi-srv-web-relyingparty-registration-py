@@ -296,11 +296,25 @@ CREATE TABLE IF NOT EXISTS `intended_use_purpose` (
 CREATE TABLE IF NOT EXISTS `provided_attestation` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `format` varchar(100) NOT NULL,
-  `meta` longtext NOT NULL,
+  `type` text NOT NULL,
   `user_id` int(11) NOT NULL,
   PRIMARY KEY (`id`),
   KEY `user_id` (`user_id`),
   CONSTRAINT `provided_attestation_ibfk_2` FOREIGN KEY (`user_id`) REFERENCES `user` (`user_id`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+
+-- TS11 4.3.3 TrustAuthority. framework_type: aki | etsi_tl | openid_federation (validated in the code);
+-- is_lote is only set for etsi_tl.
+CREATE TABLE IF NOT EXISTS `provided_attestation_trusted_authority` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `provided_attestation_id` int(11) NOT NULL,
+  `framework_type` varchar(30) NOT NULL,
+  `value` text NOT NULL,
+  `is_lote` tinyint(1) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `provided_attestation_id` (`provided_attestation_id`),
+  CONSTRAINT `provided_attestation_trusted_authority_ibfk_1` FOREIGN KEY (`provided_attestation_id`) REFERENCES `provided_attestation` (`id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 
@@ -352,6 +366,8 @@ CREATE TABLE IF NOT EXISTS `wallet_relying_party` (
   `is_psb` tinyint(1) NOT NULL,
   `registry_uri` text NOT NULL,
   `supervisory_authority_id` int(11) NOT NULL,
+  `created_at` date NOT NULL,
+  `revoked_at` date DEFAULT NULL,
   `user_id` int(11) NOT NULL,
   PRIMARY KEY (`id`),
   KEY `provider_id` (`provider_id`),
@@ -368,11 +384,16 @@ CREATE TABLE IF NOT EXISTS `wallet_relying_party_service` (
   `wallet_relying_party_id` int(11) DEFAULT NULL,
   `service_trade_name` varchar(255) NOT NULL,
   `service_identifier` varchar(255) NOT NULL,
-  `email` varchar(255) NOT NULL,
-  `phone` varchar(255) NOT NULL,
+  `email` varchar(255) DEFAULT NULL,
+  `phone` varchar(255) DEFAULT NULL,
   `is_intermediary` tinyint(1) NOT NULL,
+  `status` varchar(20) NOT NULL DEFAULT 'active',
+  `created_at` date NOT NULL,
+  `suspended_at` date DEFAULT NULL,
+  `revoked_at` date DEFAULT NULL,
   `user_id` int(11) NOT NULL,
   PRIMARY KEY (`id`),
+  UNIQUE KEY `wrp_service_identifier` (`wallet_relying_party_id`,`service_identifier`),
   KEY `wallet_relying_party_id` (`wallet_relying_party_id`),
   KEY `user_id` (`user_id`),
   CONSTRAINT `wallet_relying_party_service_ibfk_1` FOREIGN KEY (`wallet_relying_party_id`) REFERENCES `wallet_relying_party` (`id`),
@@ -410,15 +431,42 @@ CREATE TABLE IF NOT EXISTS `wrp_intended_use` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 
-CREATE TABLE IF NOT EXISTS `wrp_intermediary` (
+-- TS5 2.4.14 ServiceReference: (identifier, serviceIdentifier, registryURI) of a service that may be
+-- registered in another registry, so there is no foreign key to the referenced service.
+CREATE TABLE IF NOT EXISTS `wrp_uses_intermediary` (
   `id` int(11) NOT NULL AUTO_INCREMENT,
   `wrp_service_id` int(11) NOT NULL,
-  `intermediary_wrp_id` int(11) NOT NULL,
+  `identifier` varchar(128) NOT NULL,
+  `service_identifier` varchar(255) NOT NULL,
+  `registry_uri` varchar(255) NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `wrp_uses_intermediary_ref` (`wrp_service_id`,`identifier`,`service_identifier`,`registry_uri`),
+  CONSTRAINT `wrp_uses_intermediary_ibfk_1` FOREIGN KEY (`wrp_service_id`) REFERENCES `wallet_relying_party_service` (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+
+CREATE TABLE IF NOT EXISTS `wrp_served_wrp_service` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `wrp_service_id` int(11) NOT NULL,
+  `identifier` varchar(128) NOT NULL,
+  `service_identifier` varchar(255) NOT NULL,
+  `registry_uri` varchar(255) NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `wrp_served_wrp_service_ref` (`wrp_service_id`,`identifier`,`service_identifier`,`registry_uri`),
+  CONSTRAINT `wrp_served_wrp_service_ibfk_1` FOREIGN KEY (`wrp_service_id`) REFERENCES `wallet_relying_party_service` (`id`)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+
+-- TS5 2.4.1 issuerPolicies
+CREATE TABLE IF NOT EXISTS `wrp_service_policy` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `wrp_service_id` int(11) NOT NULL,
+  `policy_id` int(11) NOT NULL,
   PRIMARY KEY (`id`),
   KEY `wrp_service_id` (`wrp_service_id`),
-  KEY `intermediary_wrp_id` (`intermediary_wrp_id`),
-  CONSTRAINT `wrp_intermediary_ibfk_1` FOREIGN KEY (`wrp_service_id`) REFERENCES `wallet_relying_party_service` (`id`),
-  CONSTRAINT `wrp_intermediary_ibfk_2` FOREIGN KEY (`intermediary_wrp_id`) REFERENCES `wallet_relying_party_service` (`id`)
+  KEY `policy_id` (`policy_id`),
+  CONSTRAINT `wrp_service_policy_ibfk_1` FOREIGN KEY (`wrp_service_id`) REFERENCES `wallet_relying_party_service` (`id`),
+  CONSTRAINT `wrp_service_policy_ibfk_2` FOREIGN KEY (`policy_id`) REFERENCES `policy` (`id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 
@@ -430,18 +478,6 @@ CREATE TABLE IF NOT EXISTS `wrp_provided_attestation` (
   CONSTRAINT `wrp_provided_attestation_ibfk_1` FOREIGN KEY (`wrp_service_id`) REFERENCES `wallet_relying_party_service` (`id`),
   CONSTRAINT `wrp_provided_attestation_ibfk_2` FOREIGN KEY (`provided_attestation_id`) REFERENCES `provided_attestation` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
-
-
-CREATE TABLE IF NOT EXISTS `wrp_servedwrpservices` (
-  `id` int(11) NOT NULL AUTO_INCREMENT,
-  `wrp_service_id` int(11) NOT NULL,
-  `servedWRPServices` int(11) NOT NULL,
-  PRIMARY KEY (`id`),
-  KEY `wrp_service_id` (`wrp_service_id`),
-  KEY `servedWRPServices` (`servedWRPServices`),
-  CONSTRAINT `wrp_servedwrpservices_ibfk_1` FOREIGN KEY (`wrp_service_id`) REFERENCES `wallet_relying_party_service` (`id`),
-  CONSTRAINT `wrp_servedwrpservices_ibfk_2` FOREIGN KEY (`servedWRPServices`) REFERENCES `wallet_relying_party_service` (`id`)
-) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 
 CREATE TABLE IF NOT EXISTS `wrp_srv_description` (

@@ -2588,8 +2588,14 @@ paths:
 
         | Attribute | Type | Description |
         |-----------|------|-------------|
-        | `format` | string | Credential format supported by the attestation as defined in TS5. |
-        | `meta` | string | Metadata associated with the provided attestation as defined in TS5. |
+        | `format` | string | Format of the attestation: one of the configured supported formats (e.g. `dc+sd-jwt`, `mso_mdoc`). |
+        | `type` | string | URI of the attestation's scheme in the catalogue, or the format-specific type (`vct` for SD-JWT VC, `doctype` for mdoc). |
+        | `trustedAuthorities` | array<TrustAuthority> | Optional. Trust anchors of the attestation (TS11 4.3.3). |
+
+        In the registration certificate (WRPRC) the attestation is written as
+        `{format, meta}` (ETSI TS 119 475, 5.2.4 Table 8): `meta` is
+        `{"vct_values": [type]}` for `dc+sd-jwt` and `{"doctype_value": type}` for
+        `mso_mdoc`. Other formats cannot be written in a WRPRC.
       tags:
         - Provided Attestation
 
@@ -2614,18 +2620,22 @@ paths:
                     type: object
                     required:
                       - format
-                      - meta
+                      - type
                     properties:
                       format:
                         type: string
-                        example: "jwt"
-                        description: Credential format (e.g., jwt, sd-jwt, mdoc)
+                        example: "dc+sd-jwt"
+                        description: Format of the attestation (one of the configured supported formats).
 
-                      meta:
-                        type: object
-                        example:
-                          vct_values:
-                            - "urn:eudi:pid:1"
+                      type:
+                        type: string
+                        example: "urn:eudi:pid:1"
+                        description: Scheme URI, or vct (SD-JWT VC) / doctype (mdoc).
+
+                      trustedAuthorities:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/TrustAuthority"
 
       responses:
         "201":
@@ -2710,27 +2720,19 @@ paths:
                     items:
                       type: object
                       properties:
-                        id:
+                        provided_attestation_id:
                           type: integer
                           example: 1
                         format:
                           type: string
-                          example: "jwt"
-                        meta:
-                          oneOf:
-                            - type: object
-                            - type: string
-                              description: Legacy row; the meta as stored (see `legacy`).
-                          example:
-                            vct_values:
-                              - "urn:eudi:pid:1"
-                        legacy:
-                          type: boolean
-                          description: |
-                            Present (true) only when the meta was stored in a legacy format.
-                            The value is returned as stored; the provided attestation must be
-                            fixed before it can be used in a registration certificate.
-                          example: true
+                          example: "dc+sd-jwt"
+                        type:
+                          type: string
+                          example: "urn:eudi:pid:1"
+                        trustedAuthorities:
+                          type: array
+                          items:
+                            $ref: "#/components/schemas/TrustAuthority"
 
         "400":
           description: Invalid input or missing fields
@@ -2949,11 +2951,12 @@ paths:
         in a single transaction: if any write fails, no data is saved.
 
         Service-level data (support URIs, service descriptions, entitlements,
-        intended uses, provided attestations and intermediaries) belongs to each
-        `WalletRelyingPartyService`, not to the Wallet Relying Party.
+        intended uses, provided attestations, issuer policies and intermediaries)
+        belongs to each `WalletRelyingPartyService`, not to the Wallet Relying Party.
 
-        A service that uses intermediaries (`usesIntermediary` non-empty) is always
-        stored with `isIntermediary = false`.
+        Set by the Registrar, not by the request (TS5 2.1 and 2.4.1): `registryURI`
+        (this registry's URI; a value in the request is ignored), `createdAt` (today)
+        and, for each service, `status` (`active`) and `createdAt` (today).
 
         ### Request Parameters
 
@@ -2969,7 +2972,6 @@ paths:
         | `tradeName` | string | Commercial name of the Wallet Relying Party (optional, at most 255 characters). |
         | `provider_id` | integer | Reference to a previously registered Provider. |
         | `supervisoryAuthority` | integer | Reference to a previously registered Supervisory Authority. |
-        | `registryURI` | string (URI) | Registry URI associated with the Wallet Relying Party. |
         | `isPSB` | boolean | Indicates whether the Wallet Relying Party is a PSB. |
         | `WalletRelyingPartyService` | array<object> | One or more Wallet Relying Party Service objects (see `WalletRelyingPartyService` schema). |
       tags:
@@ -2996,7 +2998,6 @@ paths:
                       - provider_id
                       - isPSB
                       - supervisoryAuthority
-                      - registryURI
                       - WalletRelyingPartyService
                     properties:
                       tradeName:
@@ -3011,10 +3012,6 @@ paths:
                         type: integer
                         minimum: 1
                         example: 1
-                      registryURI:
-                        type: string
-                        format: uri
-                        example: "https://registry.example.com"
                       isPSB:
                         type: boolean
                         example: false
@@ -3104,14 +3101,14 @@ paths:
         them with an existing Wallet Relying Party.
 
         The Wallet Relying Party and every referenced object (intended uses,
-        provided attestations, intermediary and served services) must belong to
-        the authenticated user.
+        provided attestations, issuer policies) must belong to the authenticated user.
+        Intermediary and served services are ServiceReferences and may be registered
+        in another registry.
 
         All services and their associations are written in a single transaction:
         if any write fails, no data is saved.
 
-        A service that uses intermediaries (`usesIntermediary` non-empty) is always
-        stored with `isIntermediary = false`.
+        Each service is created with `status = active` and `createdAt` = today.
 
         ### Request Parameters
 
@@ -3471,10 +3468,13 @@ paths:
     post:
       summary: Update Uses Intermediary for Wallet Relying Party Service
       description: |
-        Associates one or more intermediary Wallet Relying Parties Service with an existing
-        Wallet Relying Party Service.
+        Adds one or more intermediaries (TS5 2.4.14 ServiceReference) to an existing
+        Wallet Relying Party Service. An intermediary may be registered in another
+        registry, so it is not looked up.
 
-        All referenced Wallet Relying Parties Service must belong to the authenticated user.
+        The Wallet Relying Party Service must belong to the authenticated user and must
+        not be an intermediary itself (TS5 2.4.1: `isIntermediary` SHALL be false when
+        `usesIntermediaries` is present).
 
         ### Request Parameters
 
@@ -3482,7 +3482,7 @@ paths:
         |-----------|-------------|
         | `hash_pid` | Authenticated user session identifier. |
         | `wrp_service_id` | Identifier of the Wallet Relying Party Service to update. |
-        | `uses_intermediary_ids` | List of Wallet Relying Party Service identifiers representing intermediary services. |
+        | `usesIntermediaries` | ServiceReferences of the intermediary services. |
       tags:
         - WalletRelyingPartyService
       requestBody:
@@ -3494,7 +3494,7 @@ paths:
               required:
                 - hash_pid
                 - wrp_service_id
-                - uses_intermediary_ids
+                - usesIntermediaries
               properties:
                 hash_pid:
                   type: string
@@ -3505,11 +3505,11 @@ paths:
                   type: integer
                   example: 1
 
-                uses_intermediary_ids:
+                usesIntermediaries:
                   type: array
+                  minItems: 1
                   items:
-                    type: integer
-                  example: [10, 11]
+                    $ref: "#/components/schemas/ServiceReference"
 
       responses:
         "200":
@@ -3610,7 +3610,7 @@ paths:
     post:
       summary: Remove Uses Intermediary from Wallet Relying Party Service
       description: |
-        Removes one or more intermediary Wallet Relying Party Service associations from an
+        Removes one or more intermediaries (TS5 2.4.14 ServiceReference) from an
         existing Wallet Relying Party Service.
 
         ### Request Parameters
@@ -3619,7 +3619,7 @@ paths:
         |-----------|-------------|
         | `hash_pid` | Authenticated user session identifier. |
         | `wrp_service_id` | Identifier of the Wallet Relying Party Service to update. |
-        | `uses_intermediary_ids` | List of intermediary Wallet Relying Party Service identifiers to remove. |
+        | `usesIntermediaries` | ServiceReferences of the intermediary services to remove. |
       tags:
         - WalletRelyingPartyService
       requestBody:
@@ -3631,7 +3631,7 @@ paths:
               required:
                 - hash_pid
                 - wrp_service_id
-                - uses_intermediary_ids
+                - usesIntermediaries
               properties:
                 hash_pid:
                   type: string
@@ -3642,11 +3642,11 @@ paths:
                   type: integer
                   example: 1
 
-                uses_intermediary_ids:
+                usesIntermediaries:
                   type: array
+                  minItems: 1
                   items:
-                    type: integer
-                  example: [7, 8]
+                    $ref: "#/components/schemas/ServiceReference"
 
       responses:
         "200":
@@ -3831,7 +3831,7 @@ paths:
         | Parameter | Type | Description |
         |-----------|------|-------------|
         | `hash_pid` | string | Authenticated user session identifier. |
-        | `intermediary_id` | integer | Identifier of the intermediary Wallet Relying Party Service to be associated with the WRPRC. If omitted, no Intermediary is included in the certificate. |
+        | `intermediary_id` | integer | Identifier of a local intermediary Wallet Relying Party Service to be associated with the WRPRC. It must be an intermediary and be in the `usesIntermediaries` of the Intended Use's service (matched by its ServiceReference: semantic identifier, serviceIdentifier, registryURI). If omitted, no Intermediary is included in the certificate. |
         | `intended_use_id` | integer | Identifier of the Intended Use for which the WRPRC will be generated. |
 
       requestBody:
@@ -3930,7 +3930,7 @@ paths:
         | Parameter | Type | Description |
         |-----------|------|-------------|
         | `hash_pid` | string | Authenticated user session identifier. |
-        | `intermediary_id` | integer | Identifier of the intermediary Wallet Relying Party Service to be associated with the WRPRC. If omitted, no Intermediary is included in the certificate. |
+        | `intermediary_id` | integer | Identifier of a local intermediary Wallet Relying Party Service to be associated with the WRPRC. It must be an intermediary and be in the `usesIntermediaries` of the Intended Use's service (matched by its ServiceReference: semantic identifier, serviceIdentifier, registryURI). If omitted, no Intermediary is included in the certificate. |
         | `intended_use_id` | integer | Identifier of the Intended Use for which the WRPRC will be generated. |
         | `error_type` | string | Type of the error that occurred (e.g., "invalid_signature"). |
 
@@ -4089,7 +4089,10 @@ paths:
                         example: BASE64_ENCODED_P12_FILE
 
         "400":
-          description: Missing required fields
+          description: >
+            Missing required fields, or the service has no support URI (TS5 2.4.1 allows
+            email or phone instead, but the WRPAC needs a support URI): "Wallet Relying Party
+            Service 21 has no support URI; a support URI is required to issue an access certificate."
           content:
             application/json:
               schema:
@@ -4113,8 +4116,6 @@ paths:
         "403":
           description: Resource does not belong to the authenticated user
 
-        "422":
-          $ref: "#/components/responses/CertificateLegacyData"
         "500":
           description: Internal server error
 
@@ -4201,7 +4202,10 @@ paths:
                         example: BASE64_ENCODED_P12_FILE
 
         "400":
-          description: Missing required fields
+          description: >
+            Missing required fields, or the service has no support URI (TS5 2.4.1 allows
+            email or phone instead, but the WRPAC needs a support URI): "Wallet Relying Party
+            Service 21 has no support URI; a support URI is required to issue an access certificate."
           content:
             application/json:
               schema:
@@ -4225,8 +4229,6 @@ paths:
         "403":
           description: Resource does not belong to the authenticated user
 
-        "422":
-          $ref: "#/components/responses/CertificateLegacyData"
         "500":
           description: Internal server error
 
@@ -4543,14 +4545,16 @@ components:
 
     WalletRelyingPartyService:
       type: object
-      description: Wallet Relying Party Service (TS5/TS6).
+      description: |
+        Wallet Relying Party Service (TS5 1.6.1, 2.4.1).
+
+        At least one of `supportURIs`, `email` or `phone` is required (CIR Annex I (7)).
+        `serviceIdentifier` is unique within the Wallet Relying Party (409 when it is
+        already used, 400 when it is repeated in the request).
       required:
         - serviceTradeName
         - serviceIdentifier
-        - supportURIs
         - srvDescription
-        - email
-        - phone
       properties:
         serviceTradeName:
           type: string
@@ -4571,7 +4575,7 @@ components:
         isIntermediary:
           type: boolean
           default: false
-          description: Ignored (stored as false) when `usesIntermediary` is non-empty.
+          description: Must be false when `usesIntermediaries` is non-empty (400 otherwise).
         supportURIs:
           type: array
           items:
@@ -4620,22 +4624,76 @@ components:
             type: integer
             minimum: 1
           example: [1]
-        usesIntermediary:
+        issuerPolicies_ids:
           type: array
-          description: Wallet Relying Party Services owned by the user and flagged as intermediary.
+          description: |
+            issuerPolicies (TS5 2.4.1): Policies owned by the user, with a Wallet Relying
+            Party policy type.
           uniqueItems: true
           items:
             type: integer
             minimum: 1
+          example: []
+        usesIntermediaries:
+          type: array
+          description: Intermediaries used by this service (may be registered in another registry).
+          uniqueItems: true
+          items:
+            $ref: "#/components/schemas/ServiceReference"
           example: []
         servedWRPServices:
           type: array
-          description: Wallet Relying Party Services owned by the user served by this service.
+          description: |
+            Services served by this service (may be registered in another registry).
+            Only when `isIntermediary` is true (400 otherwise).
           uniqueItems: true
           items:
-            type: integer
-            minimum: 1
+            $ref: "#/components/schemas/ServiceReference"
           example: []
+
+    ServiceReference:
+      type: object
+      description: |
+        TS5 2.4.14 ServiceReference: identifies a Wallet Relying Party Service across registries.
+      required:
+        - identifier
+        - serviceIdentifier
+        - registryURI
+      properties:
+        identifier:
+          type: string
+          maxLength: 128
+          description: organizationIdentifier (legal person) or serialNumber (natural person) of the Wallet Relying Party.
+          example: "VATPT-123456789"
+        serviceIdentifier:
+          type: string
+          maxLength: 255
+          example: "my-wallet-service"
+        registryURI:
+          type: string
+          maxLength: 255
+          description: URI of the national registry API where the service is registered.
+          example: "https://registry.example.com/"
+
+    TrustAuthority:
+      type: object
+      description: TS11 4.3.3 TrustAuthority.
+      required:
+        - frameworkType
+        - value
+      properties:
+        frameworkType:
+          type: string
+          enum: [aki, etsi_tl, openid_federation]
+        value:
+          type: string
+          description: |
+            aki: base64url-encoded Authority Key Identifier; etsi_tl: Trusted List identifier (URI);
+            openid_federation: Entity Identifier.
+          example: "https://example.com/lotl.xml"
+        isLoTE:
+          type: boolean
+          description: Only with `etsi_tl` (400 otherwise); true when the list is a LoTE (ETSI TS 119 602).
 
     FullInfoWalletRelyingParty:
       type: object
@@ -4656,6 +4714,14 @@ components:
         registryURI:
           type: string
           example: "https://registry.example.com"
+        createdAt:
+          type: string
+          format: date
+          example: "2026-12-15"
+        revokedAt:
+          type: string
+          format: date
+          nullable: true
         SupervisoryAuthority:
           type: object
           nullable: true
@@ -4702,6 +4768,27 @@ components:
           example: "client-a"
         isIntermediary:
           type: boolean
+        status:
+          type: string
+          enum: [active, suspended, revoked]
+        createdAt:
+          type: string
+          format: date
+          example: "2026-12-15"
+        suspendedAt:
+          type: string
+          format: date
+          nullable: true
+        revokedAt:
+          type: string
+          format: date
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        phone:
+          type: string
+          nullable: true
         entitlements:
           type: array
           items:
@@ -4723,16 +4810,14 @@ components:
           type: array
           items:
             type: string
-        usesIntermediary:
+        usesIntermediaries:
           type: array
-          description: Intermediary Wallet Relying Party Service ids.
           items:
-            type: integer
+            $ref: "#/components/schemas/ServiceReference"
         servedWRPServices:
           type: array
-          description: Served Wallet Relying Party Service ids.
           items:
-            type: integer
+            $ref: "#/components/schemas/ServiceReference"
         providedAttestation:
           type: array
           items:
@@ -4742,7 +4827,22 @@ components:
                 type: integer
               format:
                 type: string
-              meta:
+              type:
+                type: string
+              trustedAuthorities:
+                type: array
+                items:
+                  $ref: "#/components/schemas/TrustAuthority"
+        issuerPolicies:
+          type: array
+          items:
+            type: object
+            properties:
+              policy_id:
+                type: integer
+              policyURI:
+                type: string
+              type:
                 type: string
         intendedUses:
           type: array
@@ -4864,11 +4964,17 @@ components:
                 code: 400
                 message: Legal Entity has neither legal person nor natural person data; one of them is required to issue a registration certificate.
             intermediary:
-              summary: Intermediary not valid for this service
+              summary: Intermediary not in the usesIntermediaries of the service
               value:
                 status: error
                 code: 400
-                message: The usesIntermediary ID 14 does not belong to this Wallet Relying Party
+                message: Wallet Relying Party Service 14 is not in the usesIntermediaries of Wallet Relying Party Service 21.
+            notIntermediary:
+              summary: intermediary_id is not an intermediary service
+              value:
+                status: error
+                code: 400
+                message: Wallet Relying Party Service 14 is not an intermediary.
 
     CertificateUpstreamError:
       description: >
@@ -4919,14 +5025,13 @@ components:
 
     CertificateLegacyData:
       description: >
-        A credential, claim or provided attestation of this request is stored in a
-        legacy format by an old version of `/credential/create` or
-        `/provided_attestation/create` (claim path as text such as `$.address`,
-        meta as a plain string, or valid JSON of the wrong type). The message names
-        the record to fix; it is listed with `"legacy": true` by `/credential/list`,
-        `/list_claim` or `/provided_attestation/list`. Nothing is signed and no
-        certificate is issued. `/wallet_rp/certificate` and
-        `/wallet_rp/certificate_error` only check provided attestations.
+        A credential or claim of this request is stored in a legacy format by an old
+        version of `/credential/create` (claim path as text such as `$.address`, meta
+        as a plain string, or valid JSON of the wrong type): the message names the
+        record to fix; it is listed with `"legacy": true` by `/credential/list` or
+        `/list_claim`. Or a provided attestation of the service cannot be written in
+        the WRPRC (ETSI TS 119 475, 5.2.4 Table 8): its format is not `dc+sd-jwt` or
+        `mso_mdoc`, or it has no type. Nothing is signed and no certificate is issued.
       content:
         application/json:
           schema:
@@ -4944,12 +5049,12 @@ components:
                 status: error
                 code: 422
                 message: "Credential 3: meta is stored in a legacy format ('pid'); it must be a JSON object. Update the credential before issuing a certificate."
-            legacyProvidedAttestationMeta:
-              summary: Provided attestation meta stored in a legacy format (all certificate routes)
+            unsupportedProvidedAttestationFormat:
+              summary: Provided attestation format without a WRPRC meta
               value:
                 status: error
                 code: 422
-                message: "Provided attestation 61: meta is stored in a legacy format ('pid'); it must be a JSON object. Update the provided attestation before issuing a certificate."
+                message: "Provided attestation format 'jwt_vc_json' is not supported in registration certificates (supported: dc+sd-jwt, mso_mdoc)."
 
     CertificateServerError:
       description: Database or internal error. No certificate is issued.

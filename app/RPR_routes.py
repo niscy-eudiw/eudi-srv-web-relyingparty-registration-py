@@ -1926,39 +1926,44 @@ def create_provided_attestation():
 
     result = []
 
-    #validation
+    #validation (TS5 2.4.8 ProvidedAttestation: format, type, trustedAuthorities)
+    to_insert = []
     for providesAttestation in providesAttestations:
         if not isinstance(providesAttestation, dict):
             return error_invalid("Each providesAttestation must be an object.")
 
-        missing = validate_required_fields(providesAttestation, ["format", "meta"])
+        missing = validate_required_fields(providesAttestation, ["format", "type"])
         if missing:
             return error_response("Missing required fields.", missing)
 
-        error = check_field_types(providesAttestation, {"format": str})
+        error = check_field_types(providesAttestation, {"format": str, "type": str})
         if error:
             return error
-
-        if not isinstance(providesAttestation["meta"], dict):
-            return error_response(
-                "Field 'meta' must be an object."
-            )
         
         if providesAttestation["format"] not in cfgserv.formats["SUPPORTED_FORMATS"]:
             return error_invalid(
                 f"Invalid Provides Attestation format. Must be one of: "
                 f"{', '.join(cfgserv.formats['SUPPORTED_FORMATS'])}"
             )
+
+        error, trusted_authorities = validate_trusted_authorities(providesAttestation.get("trustedAuthorities") or [])
+        if error:
+            return error
+
+        to_insert.append((providesAttestation["format"], providesAttestation["type"].strip(), trusted_authorities))
     
     #insert data base
     try:
         with db.transaction() as cursor:
-            for providesAttestation in providesAttestations:
-                format = providesAttestation.get("format")
-                meta = serialize_json(providesAttestation["meta"])
-
-                provided_attestation_id = db.insert_provided_attestation(format, meta, user_id, cursor=cursor)
+            for format, type_, trusted_authorities in to_insert:
+                provided_attestation_id = db.insert_provided_attestation(format, type_, user_id, cursor=cursor)
                 result.append(provided_attestation_id)
+
+                for authority in trusted_authorities:
+                    db.insert_provided_attestation_trusted_authority(
+                        provided_attestation_id, authority["frameworkType"], authority["value"], authority["isLoTE"],
+                        cursor=cursor
+                    )
     except db.DatabaseError as e:
         return db_write_error(e)
 
@@ -2089,6 +2094,75 @@ def list_supervisory_authority():
     return list_response("Supervisory Authority retrieved successfully.", result, "supervisory_authority")
 
 ## -wrp
+# TS5 2.4.14 ServiceReference: lengths of the wrp_uses_intermediary / wrp_served_wrp_service columns
+SERVICE_REFERENCE_MAX_LENGTHS = {"identifier": 128, "serviceIdentifier": 255, "registryURI": 255}
+
+def validate_service_references(refs, field):
+    """Validates an array of TS5 2.4.14 ServiceReference objects (identifier, serviceIdentifier, registryURI).
+
+    The referenced service may be registered in another registry, so it is not looked up.
+    Returns (error, normalized_refs). error is a Flask response tuple or None.
+    """
+    if not is_list_of(refs, lambda value: isinstance(value, dict)):
+        return error_invalid(f"{field} must be an array of objects with identifier, serviceIdentifier and registryURI."), None
+
+    normalized = []
+    for ref in refs:
+        missing = validate_required_fields(ref, list(SERVICE_REFERENCE_MAX_LENGTHS))
+        if missing:
+            return error_response(f"Missing required fields in {field}.", missing), None
+
+        for name, max_length in SERVICE_REFERENCE_MAX_LENGTHS.items():
+            if not is_non_blank_str(ref[name]) or len(ref[name].strip()) > max_length:
+                return error_invalid(f"{field}.{name} must be a non-empty string with at most {max_length} characters."), None
+
+        obj = {name: ref[name].strip() for name in SERVICE_REFERENCE_MAX_LENGTHS}
+
+        # Repeated references in the request are a 400; 409 is reserved for conflicts with existing rows
+        if obj in normalized:
+            return error_invalid(f"{field} contains a repeated reference: {obj}."), None
+
+        normalized.append(obj)
+
+    return None, normalized
+
+def validate_trusted_authorities(trusted_authorities):
+    """Validates an array of TS11 4.3.3 TrustAuthority objects (frameworkType, value, isLoTE).
+
+    Returns (error, normalized). isLoTE is None unless frameworkType is etsi_tl.
+    """
+    if not is_list_of(trusted_authorities, lambda value: isinstance(value, dict)):
+        return error_invalid("trustedAuthorities must be an array of objects."), None
+
+    normalized = []
+    for authority in trusted_authorities:
+        missing = validate_required_fields(authority, ["frameworkType", "value"])
+        if missing:
+            return error_response("Missing required fields in trustedAuthorities.", missing), None
+
+        framework_type = authority["frameworkType"]
+        if framework_type not in db.TRUST_FRAMEWORK_TYPES:
+            return error_invalid(
+                f"Invalid trustedAuthorities.frameworkType. Must be one of: {', '.join(db.TRUST_FRAMEWORK_TYPES)}"
+            ), None
+
+        if not is_non_blank_str(authority["value"]):
+            return error_invalid("trustedAuthorities.value must be a non-empty string."), None
+
+        is_lote = authority.get("isLoTE")
+        if is_lote is not None:
+            if not isinstance(is_lote, bool):
+                return error_invalid("trustedAuthorities.isLoTE must be a boolean."), None
+            # TS11 4.3.3: isLoTE SHALL NOT be used with the other framework types
+            if framework_type != db.TRUST_FRAMEWORK_TYPE_LOTE:
+                return error_invalid(
+                    f"trustedAuthorities.isLoTE can only be used with frameworkType '{db.TRUST_FRAMEWORK_TYPE_LOTE}'."
+                ), None
+
+        normalized.append({"frameworkType": framework_type, "value": authority["value"].strip(), "isLoTE": is_lote})
+
+    return None, normalized
+
 def validate_wrp_services(wrp_services, user_id, claimed_intended_uses):
     """Validates a list of WalletRelyingPartyService objects (types, ownership, uniqueness).
 
@@ -2103,18 +2177,23 @@ def validate_wrp_services(wrp_services, user_id, claimed_intended_uses):
     normalized = []
 
     for svc in wrp_services:
-        missing = validate_required_fields(svc, ["serviceTradeName", "serviceIdentifier", "supportURIs", "srvDescription", "email", "phone"])
+        missing = validate_required_fields(svc, ["serviceTradeName", "serviceIdentifier", "srvDescription"])
         if missing:
             return error_response("Missing required fields.", missing), None
 
-        for field in ("serviceTradeName", "serviceIdentifier", "email", "phone"):
+        for field in ("serviceTradeName", "serviceIdentifier"):
             if not is_non_blank_str(svc[field]) or len(svc[field].strip()) > 255:
+                return error_invalid(f"{field} must be a non-empty string with at most 255 characters."), None
+
+        # TS5 2.4.1: email and phone are optional
+        for field in ("email", "phone"):
+            if svc.get(field) is not None and (not is_non_blank_str(svc[field]) or len(svc[field].strip()) > 255):
                 return error_invalid(f"{field} must be a non-empty string with at most 255 characters."), None
 
         if "isIntermediary" in svc and not isinstance(svc["isIntermediary"], bool):
             return error_invalid("isIntermediary must be a boolean."), None
 
-        for field in ("intendedUse_ids", "providesAttestations_ids", "usesIntermediary", "servedWRPServices"):
+        for field in ("intendedUse_ids", "providesAttestations_ids", "issuerPolicies_ids"):
             ids = svc.get(field) or []
             if not is_list_of(ids, is_id):
                 return error_invalid(f"{field} must be an array of positive integers."), None
@@ -2128,8 +2207,16 @@ def validate_wrp_services(wrp_services, user_id, claimed_intended_uses):
             if not is_list_of(svc.get(field) or [], is_str):
                 return error_invalid(f"{field} must be an array of strings."), None
 
-        if not is_list_of(svc["supportURIs"], is_non_blank_str):
+        supportURIs = svc.get("supportURIs") or []
+        if not is_list_of(supportURIs, is_non_blank_str):
             return error_invalid("supportURIs must be an array of non-empty strings."), None
+
+        email = svc["email"].strip() if svc.get("email") is not None else None
+        phone = svc["phone"].strip() if svc.get("phone") is not None else None
+
+        # TS5 2.4.1 / CIR Annex I (7): at least one of supportURI, email or phone
+        if not supportURIs and email is None and phone is None:
+            return error_response("At least one of the following fields is required.", "supportURIs, email or phone"), None
 
         if not is_list_of(svc["srvDescription"], lambda value: isinstance(value, dict)):
             return error_invalid("srvDescription must be an array of objects."), None
@@ -2148,12 +2235,29 @@ def validate_wrp_services(wrp_services, user_id, claimed_intended_uses):
 
             srv_descriptions.append({"lang": srvDescription["lang"], "content": srvDescription["content"].strip()})
 
+        error, usesIntermediaries = validate_service_references(svc.get("usesIntermediaries") or [], "usesIntermediaries")
+        if error:
+            return error, None
+
+        error, servedWRPServices = validate_service_references(svc.get("servedWRPServices") or [], "servedWRPServices")
+        if error:
+            return error, None
+
+        isIntermediary = svc.get("isIntermediary", False)
+
+        # TS5 2.4.1: isIntermediary SHALL be FALSE if usesIntermediaries is present
+        if isIntermediary and usesIntermediaries:
+            return error_invalid("isIntermediary must be false when usesIntermediaries is present."), None
+
+        # TS5 2.4.1: servedWRPServices only in intermediary services
+        if servedWRPServices and not isIntermediary:
+            return error_invalid("servedWRPServices can only be used when isIntermediary is true."), None
+
         intendedUse_ids = svc.get("intendedUse_ids") or []
         entitlements = svc.get("entitlements") or []
         subEntitlements = svc.get("subEntitlements") or []
         providesAttestations_ids = svc.get("providesAttestations_ids") or []
-        usesIntermediarys = svc.get("usesIntermediary") or []
-        servedWRPServices = svc.get("servedWRPServices") or []
+        issuerPolicies_ids = svc.get("issuerPolicies_ids") or []
 
         for entitlement in entitlements:
             if entitlement not in entitlement_values:
@@ -2163,20 +2267,19 @@ def validate_wrp_services(wrp_services, user_id, claimed_intended_uses):
             if sub_entitlement not in entitlement_values:
                 return error_invalid(f"Invalid sub entitlement. Must be one of: {', '.join(entitlement_values)}"), None
 
-        for servedWRPService in servedWRPServices:
-            if user_id != db.check_wrp_service(servedWRPService):
-                return error_invalid(f"The served WRP Service ID {servedWRPService} does not belong to this user"), None
-
-        for usesIntermediary in usesIntermediarys:
-            if user_id != db.check_wrp_service(usesIntermediary):
-                return error_invalid(f"The usesIntermediary ID {usesIntermediary} does not belong to this user"), None
-
-            if db.check_wrp_intermediary(usesIntermediary) != 1:
-                return error_invalid(f"The usesIntermediary ID {usesIntermediary} is not a Intermediary Wallet Relying Party Service"), None
-
         for providesAttestations_id in providesAttestations_ids:
             if user_id != db.check_provided_attestation(providesAttestations_id):
                 return error_invalid(f"The providesAttestations ID {providesAttestations_id} does not belong to this user"), None
+
+        for policy_id in issuerPolicies_ids:
+            row = db.check_policy(policy_id)
+
+            if not row or row[0] is None:
+                return error_invalid(f"Policy {policy_id} not found"), None
+            if user_id[0] != row[0]:
+                return error_invalid(f"The Policy ID {policy_id} does not belong to this user"), None
+            if row[1] not in cfgserv.relying_party["Type of Policy"]:
+                return error_invalid(f"The policy has an incorrect type; it must be a policy with a type for 'Wallet Relying Party'(intention: wrp). Must be one of: {', '.join(cfgserv.relying_party['Type of Policy'])}"), None
 
         for intendedUse_id in intendedUse_ids:
             if user_id != db.check_intendedUse(intendedUse_id):
@@ -2193,19 +2296,25 @@ def validate_wrp_services(wrp_services, user_id, claimed_intended_uses):
         normalized.append({
             "serviceTradeName": svc["serviceTradeName"].strip(),
             "serviceIdentifier": svc["serviceIdentifier"].strip(),
-            "email": svc["email"].strip(),
-            "phone": svc["phone"].strip(),
-            # A service that uses intermediaries cannot itself be an intermediary
-            "isIntermediary": False if usesIntermediarys else svc.get("isIntermediary", False),
+            "email": email,
+            "phone": phone,
+            "isIntermediary": isIntermediary,
             "entitlements": entitlements,
             "subEntitlements": subEntitlements,
-            "usesIntermediary": usesIntermediarys,
-            "supportURIs": [value.strip() for value in svc["supportURIs"]],
+            "usesIntermediaries": usesIntermediaries,
+            "supportURIs": [value.strip() for value in supportURIs],
             "srvDescription": srv_descriptions,
             "providesAttestations_ids": providesAttestations_ids,
+            "issuerPolicies_ids": issuerPolicies_ids,
             "intendedUse_ids": intendedUse_ids,
             "servedWRPServices": servedWRPServices,
         })
+
+    # TS5 2.4.1.1: serviceIdentifier is unique within the Wallet Relying Party
+    identifiers = [svc["serviceIdentifier"] for svc in normalized]
+    repeated = sorted({value for value in identifiers if identifiers.count(value) > 1})
+    if repeated:
+        return error_invalid(f"serviceIdentifier repeated in this request: {', '.join(repeated)}."), None
 
     return None, normalized
 
@@ -2237,7 +2346,7 @@ def create_wrp():
     claimed_intended_uses = set()
 
     for wrp in wrps:
-        missing = validate_required_fields(wrp, ["provider_id", "isPSB", "supervisoryAuthority", "registryURI", "WalletRelyingPartyService"])
+        missing = validate_required_fields(wrp, ["provider_id", "isPSB", "supervisoryAuthority", "WalletRelyingPartyService"])
         if missing:
             return error_response("Missing required fields.", missing)
 
@@ -2247,9 +2356,6 @@ def create_wrp():
         for field in ("provider_id", "supervisoryAuthority"):
             if not is_id(wrp[field]):
                 return error_invalid(f"{field} must be a positive integer.")
-
-        if not isinstance(wrp["registryURI"], str):
-            return error_invalid("registryURI must be a string.")
 
         tradeName = wrp.get("tradeName")
         if tradeName is not None and (not isinstance(tradeName, str) or len(tradeName) > 255):
@@ -2272,7 +2378,6 @@ def create_wrp():
             "provider_id": provider_id,
             "tradeName": tradeName,
             "isPSB": wrp["isPSB"],
-            "registryURI": wrp["registryURI"],
             "supervisoryAuthority": supervisoryAuthority,
             "WalletRelyingPartyService": wrp_services,
         })
@@ -2587,13 +2692,16 @@ def update_wrp_uses_intermediary():
     if not data:
         return error_response("Invalid or missing JSON body")
 
-    missing = validate_required_fields(data, ["hash_pid", "wrp_service_id", "uses_intermediary_ids"])
+    missing = validate_required_fields(data, ["hash_pid", "wrp_service_id", "usesIntermediaries"])
     if missing:
         return error_response("Missing required fields.", missing)
     
     hash_pid = data.get("hash_pid")
     wrp_service_id = data.get("wrp_service_id")
-    uses_intermediary_ids = data.get("uses_intermediary_ids", [])
+
+    error, usesIntermediaries = validate_service_references(data.get("usesIntermediaries"), "usesIntermediaries")
+    if error:
+        return error
     
     user_id = db.check_user(hash_pid)
     if user_id is None:
@@ -2602,22 +2710,28 @@ def update_wrp_uses_intermediary():
     #verification
     if user_id != db.check_wrp_service(wrp_service_id):
         return error_invalid(f"Wallet Relying Party Service id {wrp_service_id} doesn't belong to this user")
-    
-    for uses_intermediary_id in uses_intermediary_ids:
-        if user_id != db.check_wrp_service(uses_intermediary_id):
-            return error_invalid(f"Wallet Relying Party Service id {uses_intermediary_id} doesn't belong to this user")
-        
-        if db.check_wrp_intermediary(uses_intermediary_id) != 1:
-            return error_invalid(f"The usesIntermediary ID {uses_intermediary_id} is not a Intermediary Wallet Relying Party Service")
 
-        if db.check_wrp_intermediary_with_wpr(wrp_service_id, uses_intermediary_id) != []:
-            return error_invalid(f"The usesIntermediary ID {uses_intermediary_id} is already an intermediary of this Wallet Relying Party Service")
+    wrp_service = db.get_wrp_service_id(wrp_service_id)
+    if not wrp_service:
+        return error_invalid(f"Error retrieving Wallet Relying Party Service {wrp_service_id}.", code=500)
+
+    # TS5 2.4.1: isIntermediary SHALL be FALSE if usesIntermediaries is present
+    if wrp_service[0]["wrp_service_isIntermediary"]:
+        return error_invalid(f"Wallet Relying Party Service id {wrp_service_id} is an intermediary; it cannot use intermediaries")
+    
+    for ref in usesIntermediaries:
+        if db.check_wrp_uses_intermediary(wrp_service_id, ref["identifier"], ref["serviceIdentifier"], ref["registryURI"]) != []:
+            return error_invalid(f"The intermediary {ref} is already used by this Wallet Relying Party Service")
         
     #insert data base
-    for uses_intermediary_id in uses_intermediary_ids:
-        db.insert_wrp_intermediary(wrp_service_id, uses_intermediary_id)
+    try:
+        with db.transaction() as cursor:
+            for ref in usesIntermediaries:
+                db.insert_wrp_uses_intermediary(wrp_service_id, ref["identifier"], ref["serviceIdentifier"], ref["registryURI"], cursor=cursor)
+    except db.DatabaseError as e:
+        return db_write_error(e)
 
-    return update_response("Wallet Relying Party Service uses Intermediary associations updated successfully", len(uses_intermediary_ids))
+    return update_response("Wallet Relying Party Service uses Intermediary associations updated successfully", len(usesIntermediaries))
 
 @rpr.route('/wallet_rp_service/remove_intended_use', methods=['POST'])
 def remove_wrp_intended_use():
@@ -2713,13 +2827,16 @@ def remove_wrp_uses_intermediary():
     if not data:
         return error_response("Invalid or missing JSON body")
 
-    missing = validate_required_fields(data, ["hash_pid", "wrp_service_id", "uses_intermediary_ids"])
+    missing = validate_required_fields(data, ["hash_pid", "wrp_service_id", "usesIntermediaries"])
     if missing:
         return error_response("Missing required fields.", missing)
     
     hash_pid = data.get("hash_pid")
     wrp_service_id = data.get("wrp_service_id")
-    uses_intermediary_ids = data.get("uses_intermediary_ids", [])
+
+    error, usesIntermediaries = validate_service_references(data.get("usesIntermediaries"), "usesIntermediaries")
+    if error:
+        return error
     
     user_id = db.check_user(hash_pid)
     if user_id is None:
@@ -2728,13 +2845,9 @@ def remove_wrp_uses_intermediary():
     #verification
     if user_id != db.check_wrp_service(wrp_service_id):
         return error_invalid(f"Wallet Relying Party Service id {wrp_service_id} doesn't belong to this user")
-    
-    for uses_intermediary_id in uses_intermediary_ids:
-        if user_id != db.check_wrp_service(uses_intermediary_id):
-            return error_invalid(f"Wallet Relying Party Service id {uses_intermediary_id} doesn't belong to this user")
         
     #insert data base
-    deleted_count = db.delete_wrp_intermediary(wrp_service_id, uses_intermediary_ids)
+    deleted_count = db.delete_wrp_uses_intermediary(wrp_service_id, usesIntermediaries)
 
     return update_response(
         "Wallet Relying Party Service uses Intermediary associations removed successfully",
@@ -2806,9 +2919,12 @@ def list_full_info():
             "subEntitlements": s["subEntitlements"],
             "srvDescription": s["srvDescription"],
             "supportURI": s["supportURI"],
-            "usesIntermediary": s["usesIntermediary"],
+            "email": s["email"],
+            "phone": s["phone"],
+            "usesIntermediaries": s["usesIntermediaries"],
             "servedWRPServices": s["servedWRPServices"],
             "providedAttestation": s["provides_attestations"],
+            "issuerPolicies": s["issuerPolicies"],
             "intendedUses": s["intendedUses"],
         }
         for s in wrp_services
@@ -3006,16 +3122,21 @@ def wrp_access_certificate():
     if user_id != db.check_wrp_service(wrp_service_id):
         return error_invalid(f"Wallet Relying Party Service id {wrp_service_id} doesn't belong to this user")
     
-    try:
-        wrp_service = db.get_wrp_service_id(wrp_service_id)
-    except db.InvalidDataError as e:
-        # a provided attestation stored in a legacy format (#51)
-        return error_invalid(str(e), code=422)
+    wrp_service = db.get_wrp_service_id(wrp_service_id)
 
     if not wrp_service:
         return error_invalid(
             f"Wallet Relying Party Service {wrp_service_id} "
             f"doesn't have a Wallet Relying Party associated."
+        )
+
+    # TS5 2.4.1: supportURI is optional when email or phone is given, but the WRPAC needs it
+    # (ETSI TS 119 475 V1.2.1, clause 5.1.2 Table 1: supportURI -> Subject Alternative Name URI).
+    # TODO: check in ETSI TS 119 475 whether email / phone can be used in the WRPAC instead of supportURI.
+    if not wrp_service[0]["supportURI"]:
+        return error_invalid(
+            f"Wallet Relying Party Service {wrp_service_id} has no support URI; "
+            f"a support URI is required to issue an access certificate."
         )
     
     wrp = db.get_wrp_id(wrp_service[0]["wrp_id"])
@@ -3240,7 +3361,7 @@ def run_certificate_route(handler):
     except CertificateIssueError as e:
         return e.response
     except db.InvalidDataError as e:
-        # credential, claim or provided attestation stored in a legacy format (#51)
+        # credential or claim stored in a legacy format (#51)
         return error_invalid(str(e), code=422)
     except Exception:
         logger.exception(f"Unhandled error on {request.method} {request.path}")
@@ -3471,6 +3592,55 @@ def entity_sub(legal_entity, label):
     return f"{prefix}{country_code}-{identifier['identifier']}"
 
 
+def load_intermediary(intermediary_id, wrp_service_id):
+    """The WRPRC intermediary claim of the local intermediary service intermediary_id.
+
+    The service must list it in usesIntermediaries (TS5 2.4.14 ServiceReference): its semantic
+    identifier, serviceIdentifier and registryURI are resolved from the local records.
+    """
+    intermediary_service = require_first(
+        db.get_wrp_service_id(intermediary_id),
+        f"Error retrieving intermediary Wallet Relying Party Service {intermediary_id}.",
+        code=500
+    )
+
+    if not intermediary_service["wrp_service_isIntermediary"]:
+        raise CertificateIssueError(error_invalid(
+            f"Wallet Relying Party Service {intermediary_id} is not an intermediary."
+        ))
+
+    if not intermediary_service["wrp_id"]:
+        raise CertificateIssueError(error_invalid(
+            f"Intermediary Wallet Relying Party Service {intermediary_id} doesn't have a Wallet Relying Party associated."
+        ))
+
+    wrp_intermediary = require_first(
+        db.get_wrp_id(intermediary_service["wrp_id"]),
+        f"Error retrieving the Wallet Relying Party of intermediary {intermediary_id}.",
+        code=500
+    )
+    legal_entity_intermediary = require_first(
+        db.get_legal_entity_id(wrp_intermediary["provider_id"]),
+        f"Error retrieving the Legal Entity of intermediary {intermediary_id}.",
+        code=500
+    )
+
+    sub = entity_sub(legal_entity_intermediary, "Intermediary Legal Entity")
+
+    if db.check_wrp_uses_intermediary(
+        wrp_service_id, sub, intermediary_service["wrp_service_identifier"], wrp_intermediary["registryURI"]
+    ) == []:
+        raise CertificateIssueError(error_invalid(
+            f"Wallet Relying Party Service {intermediary_id} is not in the usesIntermediaries of "
+            f"Wallet Relying Party Service {wrp_service_id}."
+        ))
+
+    return {
+        "sub": sub,
+        "name": intermediary_service["wrp_service_trade_name"]
+    }
+
+
 def load_certificate_subject(data):
     """Validate the request against the database and return the records the certificate is built from."""
     intended_use_id = data.get("intended_use_id")
@@ -3494,17 +3664,14 @@ def load_certificate_subject(data):
     )
 
     intermediary_id = data.get("intermediary_id")
+    intermediary = None
     if intermediary_id:
         if user_id != db.check_wrp_service(intermediary_id):
             raise CertificateIssueError(error_invalid(
                 f"Wallet Relying Party Service id {intermediary_id} doesn't belong to this user"
             ))
 
-        wrp_intermediary = db.get_wrp_intermediary(intermediary_id)
-        if not wrp_intermediary or wrp_service["wrp_service_id"] != wrp_intermediary[0]:
-            raise CertificateIssueError(error_invalid(
-                f"The usesIntermediary ID {intermediary_id} does not belong to this Wallet Relying Party"
-            ))
+        intermediary = load_intermediary(intermediary_id, wrp_service["wrp_service_id"])
 
     wrp = require_first(
         db.get_wrp_id(wrp_service["wrp_id"]),
@@ -3525,8 +3692,39 @@ def load_certificate_subject(data):
         "wrp_service": wrp_service,
         "wrp": wrp,
         "legal_entity": legal_entity,
-        "intermediary_id": intermediary_id,
+        "intermediary": intermediary,
     }
+
+
+def wrprc_attestation_meta(format, type_):
+    """meta of a provides_attestations entry of the WRPRC, from a TS5 2.4.8 ProvidedAttestation (format, type).
+
+    ETSI TS 119 475 V1.2.1, clause 5.2.4, Table 8 ("Mapping of attestation provider attributes"): the
+    provides_attestations field holds Credential objects with the subfields format and meta (and claim,
+    only if provided by the registry). Annex B.2.9 (Class Credential): meta is the "Object defining
+    additional properties defined per Credential Format", OpenID4VP [i.6] Section 6.1, i.e.
+    {"vct_values": [...]} for dc+sd-jwt and {"doctype_value": ...} for mso_mdoc, as in the WRPRC
+    example of Annex C. TS5 1.6.1 stores a single type per ProvidedAttestation, so vct_values has one value.
+
+    Other formats have no meta defined from a single type: the certificate is not issued (422).
+    """
+    if not type_:
+        raise CertificateIssueError(error_invalid(
+            f"Provided attestation of format {format!r} has no type; it is required to issue a registration certificate.",
+            code=422
+        ))
+
+    if format == "dc+sd-jwt":
+        return {"vct_values": [type_]}
+
+    if format == "mso_mdoc":
+        return {"doctype_value": type_}
+
+    raise CertificateIssueError(error_invalid(
+        f"Provided attestation format {format!r} is not supported in registration certificates "
+        f"(supported: dc+sd-jwt, mso_mdoc).",
+        code=422
+    ))
 
 
 def build_wrprc_payload(subject, iat, public_body):
@@ -3568,7 +3766,10 @@ def build_wrprc_payload(subject, iat, public_body):
         json_payload["info_uri"] = legal_entity["infoURI"][0]
 
     if wrp_service.get("provides_attestations"):
-        json_payload["provides_attestations"] = wrp_service["provides_attestations"]
+        json_payload["provides_attestations"] = [
+            {"format": attestation["format"], "meta": wrprc_attestation_meta(attestation["format"], attestation["type"])}
+            for attestation in wrp_service["provides_attestations"]
+        ]
 
     sa = subject["wrp"].get("SupervisoryAuthority")
     if sa:
@@ -3611,28 +3812,8 @@ def build_wrprc_payload(subject, iat, public_body):
             "certificate_policy": certificate_policy
         })
 
-    intermediary_id = subject["intermediary_id"]
-    if intermediary_id:
-        rp_intermediary = require_first(
-            db.get_wrp_service_id(intermediary_id),
-            f"Error retrieving intermediary Wallet Relying Party Service {intermediary_id}.",
-            code=500
-        )
-        wrp_intermediary = require_first(
-            db.get_wrp_id(rp_intermediary["wrp_id"]),
-            f"Error retrieving the Wallet Relying Party of intermediary {intermediary_id}.",
-            code=500
-        )
-        legal_entity_intermediary = require_first(
-            db.get_legal_entity_id(wrp_intermediary["provider_id"]),
-            f"Error retrieving the Legal Entity of intermediary {intermediary_id}.",
-            code=500
-        )
-
-        json_payload["intermediary"] = {
-            "sub": entity_sub(legal_entity_intermediary, "Intermediary Legal Entity"),
-            "name": rp_intermediary["wrp_service_trade_name"]
-        }
+    if subject["intermediary"]:
+        json_payload["intermediary"] = subject["intermediary"]
 
     return json_payload
 
@@ -3744,16 +3925,21 @@ def wrp_access_certificate_error():
     if user_id != db.check_wrp_service(wrp_service_id):
         return error_invalid(f"Wallet Relying Party Service id {wrp_service_id} doesn't belong to this user")
 
-    try:
-        wrp_service = db.get_wrp_service_id(wrp_service_id)
-    except db.InvalidDataError as e:
-        # a provided attestation stored in a legacy format (#51)
-        return error_invalid(str(e), code=422)
+    wrp_service = db.get_wrp_service_id(wrp_service_id)
 
     if not wrp_service:
         return error_invalid(
             f"Wallet Relying Party Service {wrp_service_id} "
             f"doesn't have a Wallet Relying Party associated."
+        )
+
+    # TS5 2.4.1: supportURI is optional when email or phone is given, but the WRPAC needs it
+    # (ETSI TS 119 475 V1.2.1, clause 5.1.2 Table 1: supportURI -> Subject Alternative Name URI).
+    # TODO: check in ETSI TS 119 475 whether email / phone can be used in the WRPAC instead of supportURI.
+    if not wrp_service[0]["supportURI"]:
+        return error_invalid(
+            f"Wallet Relying Party Service {wrp_service_id} has no support URI; "
+            f"a support URI is required to issue an access certificate."
         )
 
     wrp = db.get_wrp_id(wrp_service[0]["wrp_id"])

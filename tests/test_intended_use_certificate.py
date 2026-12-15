@@ -111,7 +111,8 @@ def records():
             "entitlements": ["https://uri.etsi.org/19475/Entitlement/Service_Provider"],
             "srvDescription": [{"lang": "en", "content": "A test service"}],
         }],
-        "wrp": [{"provider_id": 41, "isPSB": True, "SupervisoryAuthority": None}],
+        "wrp": [{"provider_id": 41, "isPSB": True, "SupervisoryAuthority": None,
+                 "registryURI": "https://registry.test/"}],
         "legal_entity": [{
             "country": "PT",
             "infoURI": ["https://rp.test"],
@@ -271,6 +272,47 @@ def test_certificate_is_issued_signed_and_stored(client, services, wrprc_key, fa
     assert [kwargs["timeout"] for _, kwargs in services.calls] == [routes.EXTERNAL_HTTP_TIMEOUT] * 3
 
 
+def use_intermediary(monkeypatch, fake_db, is_intermediary=True, listed=True):
+    """Service 51 is an intermediary of the same Wallet Relying Party; returns the
+    check_wrp_uses_intermediary calls."""
+    intermediary_service = {
+        "wrp_service_id": 51,
+        "wrp_id": 31,
+        "wrp_service_trade_name": "Intermediary Service",
+        "wrp_service_identifier": "svc-intermediary",
+        "wrp_service_isIntermediary": is_intermediary,
+    }
+    calls = []
+
+    def check_wrp_uses_intermediary(*args):
+        calls.append(args)
+        return (1,) if listed else []
+
+    db = routes.db
+    monkeypatch.setattr(db, "check_wrp_service", lambda wrp_service_id: 7)
+    monkeypatch.setattr(db, "check_wrp_uses_intermediary", check_wrp_uses_intermediary)
+    monkeypatch.setattr(
+        db, "get_wrp_service_id",
+        lambda wrp_service_id: [intermediary_service] if wrp_service_id == 51 else fake_db["wrp_service"],
+    )
+    return calls
+
+
+@pytest.mark.parametrize("is_intermediary, listed, message", [
+    (True, False, "Wallet Relying Party Service 51 is not in the usesIntermediaries of Wallet Relying Party Service 21."),
+    (False, True, "Wallet Relying Party Service 51 is not an intermediary."),
+])
+def test_intermediary_not_used_by_the_service_is_400(client, services, fake_db, monkeypatch, is_intermediary, listed, message):
+    use_intermediary(monkeypatch, fake_db, is_intermediary=is_intermediary, listed=listed)
+
+    body = dict(request_body("/intended_use/certificate"), intermediary_id=51)
+    response = client.post("/intended_use/certificate", json=body)
+
+    assert_error(response, 400, message)
+    assert services.calls == []
+    assert fake_db["inserted"] == []
+
+
 def test_single_valued_claims_are_strings_in_json_and_cbor(client, services, fake_db, monkeypatch):
     """EC errata #679: sub_ln, support_uri and supervisory_authority email/phone are
     single JSON strings, and the intermediary's name is in intermediary.name."""
@@ -282,18 +324,7 @@ def test_single_valued_claims_are_strings_in_json_and_cbor(client, services, fak
         "formURI": ["https://sa.test/form"],
     }
 
-    intermediary_service = {
-        "wrp_service_id": 51,
-        "wrp_id": 31,
-        "wrp_service_trade_name": "Intermediary Service",
-    }
-    db = routes.db
-    monkeypatch.setattr(db, "check_wrp_service", lambda wrp_service_id: 7)
-    monkeypatch.setattr(db, "get_wrp_intermediary", lambda intermediary_id: [21])
-    monkeypatch.setattr(
-        db, "get_wrp_service_id",
-        lambda wrp_service_id: [intermediary_service] if wrp_service_id == 51 else fake_db["wrp_service"],
-    )
+    uses_intermediary = use_intermediary(monkeypatch, fake_db)
 
     body = dict(request_body("/intended_use/certificate"), intermediary_id=51)
     response = client.post("/intended_use/certificate", json=body)
@@ -315,6 +346,9 @@ def test_single_valued_claims_are_strings_in_json_and_cbor(client, services, fak
             claims["intermediary"]["name"],
         ):
             assert isinstance(value, str)
+
+    # TS5 2.4.14: the intermediary is looked up in usesIntermediaries by its ServiceReference
+    assert uses_intermediary == [(21, "VATPT-123456789", "svc-intermediary", "https://registry.test/")]
 
 
 def test_certificate_error_signs_then_alters_the_claims(client, services, fake_db):
@@ -534,14 +568,14 @@ def intended_use_rows(meta, path, claim_id=4):
     ]
 
 
-def wrp_service_rows(pa_meta, pa_id=61, pa_format="dc+sd-jwt"):
+def wrp_service_rows(pa_type, pa_id=61, pa_format="dc+sd-jwt"):
     """get_wrp_service_id rows: service 21 with provided attestation pa_id
     (None: no provided attestation, the LEFT JOIN gives pa.* NULL)."""
     return [
         (21, "Test Service", "svc-1", 0, 31, 41, "Test WRP",
          "https://rp.test/support", "https://uri.etsi.org/19475/Entitlement/Service_Provider",
-         None, "en", "A test service", 11, "USE-001",
-         pa_id, pa_format, pa_meta),
+         "en", "A test service", 11, "USE-001",
+         pa_id, pa_format, pa_type),
     ]
 
 
@@ -556,8 +590,8 @@ def stored_intended_use(monkeypatch, fake_db):
 
 @pytest.fixture
 def stored_wrp_service(monkeypatch, fake_db):
-    def use(pa_meta, **kwargs):
-        rows = wrp_service_rows(pa_meta, **kwargs)
+    def use(pa_type, **kwargs):
+        rows = wrp_service_rows(pa_type, **kwargs)
         monkeypatch.setattr(routes.db, "get_wrp_service_id", REAL_GET_WRP_SERVICE_ID)
         monkeypatch.setattr(routes.db, "conn", lambda: StoredRowsConnection(rows))
     return use
@@ -574,13 +608,18 @@ def test_valid_stored_rows_are_signed(client, services, stored_intended_use):
     ]
 
 
-def test_valid_stored_provided_attestation_is_signed(client, services, stored_wrp_service):
-    stored_wrp_service(json.dumps(PID_META))
+@pytest.mark.parametrize("pa_format, pa_type, meta", [
+    ("dc+sd-jwt", "urn:test", {"vct_values": ["urn:test"]}),
+    ("mso_mdoc", "eu.europa.ec.eudi.pid.1", {"doctype_value": "eu.europa.ec.eudi.pid.1"}),
+])
+def test_stored_provided_attestation_is_signed_with_its_meta(client, services, stored_wrp_service, pa_format, pa_type, meta):
+    """ETSI TS 119 475 5.2.4 Table 8: provides_attestations is {format, meta}, meta built from the TS5 type."""
+    stored_wrp_service(pa_type, pa_format=pa_format)
 
     response = client.post("/intended_use/certificate", json=request_body("/intended_use/certificate"))
 
     assert response.status_code == 200, response.get_data(as_text=True)
-    assert signed_claims(services)["provides_attestations"] == [{"format": "dc+sd-jwt", "meta": PID_META}]
+    assert signed_claims(services)["provides_attestations"] == [{"format": pa_format, "meta": meta}]
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -637,14 +676,19 @@ def test_legacy_credential_meta_is_422_and_not_signed(client, services, fake_db,
 
 
 @pytest.mark.parametrize("route", ROUTES)
-@pytest.mark.parametrize("legacy_meta", ["pid", "42"])
-def test_legacy_provided_attestation_is_422_and_not_signed(client, services, fake_db, stored_wrp_service, route, legacy_meta):
-    stored_wrp_service(legacy_meta)
+@pytest.mark.parametrize("pa_format, pa_type, message", [
+    ("jwt_vc_json", "https://rp.test/schema",
+     "Provided attestation format 'jwt_vc_json' is not supported in registration certificates (supported: dc+sd-jwt, mso_mdoc)."),
+    ("dc+sd-jwt", None,
+     "Provided attestation of format 'dc+sd-jwt' has no type; it is required to issue a registration certificate."),
+])
+def test_provided_attestation_without_wrprc_meta_is_422_and_not_signed(
+        client, services, fake_db, stored_wrp_service, route, pa_format, pa_type, message):
+    stored_wrp_service(pa_type, pa_format=pa_format)
 
     response = client.post(route, json=request_body(route))
 
-    message = assert_error(response, 422)["message"]
-    assert message.startswith("Provided attestation 61: meta is stored in a legacy format")
+    assert_error(response, 422, message)
     assert services.calls == []
     assert fake_db["inserted"] == []
 

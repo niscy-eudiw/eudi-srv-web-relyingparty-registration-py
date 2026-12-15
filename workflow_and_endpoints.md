@@ -387,17 +387,23 @@ curl --location 'https://registry.serviceproviders.eudiw.dev/provided_attestatio
     "hash_pid": "<hash_pid>",
     "providesAttestations": [
         {
-        "format": "dc+sd-jwt",
-        "meta": {
-            "vct_values": [
-            "urn:eudi:pid:1",
-            "urn:eu.europa.ec.eudi:learning:credential:1"
+            "format": "dc+sd-jwt",
+            "type": "urn:eudi:pid:1",
+            "trustedAuthorities": [
+                {
+                    "frameworkType": "etsi_tl",
+                    "value": "https://ec.europa.eu/tools/lotl/eu-lotl.xml",
+                    "isLoTE": false
+                }
             ]
-        }
         }
     ]
 }'
 ```
+
+TS5 1.6.1 ProvidedAttestation: `format`, `type` (scheme URI, or `vct` / `doctype`) and optional
+`trustedAuthorities` (TS11 4.3.3: `frameworkType` aki | etsi_tl | openid_federation, `value`,
+`isLoTE` only with etsi_tl).
 
 ### Step 11 - Create Supervisory Authority
 #### POST /supervisory_authority/create
@@ -439,43 +445,68 @@ curl --location 'https://registry.serviceproviders.eudiw.dev/wallet_rp/create' \
         {
             "tradeName": "PY Issuer Dev",
 
-            "supportURI": [
-                "https://acme.com/support",
-                "https://help.acme.com"
-            ],
-
-            "srvDescription": [
-                {
-                    "lang": "en",
-                    "content": "Provides authentication services for ACME users."
-                },
-                {
-                    "lang": "pt",
-                    "content": "Fornece serviços de autenticação para utilizadores ACME."
-                }
-            ],
-
             "isPSB": false,
-
-            "entitlements": [
-                "asadsasd"
-            ],
-
-            "usesIntermediary": [],
-
-            "providesAttestations_id": [<provides_Attestations_id>],
-
-            "registryURI": "https://registry.acme.com",
 
             "supervisoryAuthority": <supervisory_Authority>,
 
             "provider_id": <provider_id>,
 
-            "intendedUse_ids": [<intended_Use_ids>]
+            "WalletRelyingPartyService": [
+                {
+                    "serviceTradeName": "PY Issuer Dev",
+                    "serviceIdentifier": "py-issuer-dev",
+
+                    "supportURIs": [
+                        "https://acme.com/support"
+                    ],
+                    "email": "support@acme.com",
+
+                    "srvDescription": [
+                        {
+                            "lang": "en",
+                            "content": "Provides authentication services for ACME users."
+                        },
+                        {
+                            "lang": "pt",
+                            "content": "Fornece serviços de autenticação para utilizadores ACME."
+                        }
+                    ],
+
+                    "entitlements": [
+                        "https://uri.etsi.org/19475/Entitlement/Service_Provider"
+                    ],
+
+                    "isIntermediary": false,
+
+                    "usesIntermediaries": [
+                        {
+                            "identifier": "VATPT-123456789",
+                            "serviceIdentifier": "acme-intermediary",
+                            "registryURI": "https://registry.serviceproviders.eudiw.dev/"
+                        }
+                    ],
+
+                    "providesAttestations_ids": [<provides_Attestations_id>],
+
+                    "issuerPolicies_ids": [],
+
+                    "intendedUse_ids": [<intended_Use_ids>]
+                }
+            ]
         }
     ]
 }'
 ```
+
+TS5 1.6.1:
+- `registryURI` is set by the Registrar (this registry's URI) and is not sent; `createdAt` (WRP and
+  services) and the service `status` (`active`) are also set by the registry.
+- At least one of `supportURIs`, `email` or `phone` per service. The access certificate (Step 13)
+  needs a support URI.
+- `usesIntermediaries` / `servedWRPServices` are ServiceReferences (`identifier`, `serviceIdentifier`,
+  `registryURI`); the service may be registered in another registry. `isIntermediary` must be false
+  when `usesIntermediaries` is present, and `servedWRPServices` is only for intermediaries.
+- `serviceIdentifier` is unique within the Wallet Relying Party.
 ### Step 13 - Generate Access Certificate
 #### POST /wallet_rp/certificate
 

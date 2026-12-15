@@ -21,6 +21,7 @@ This models.py file contains functions related to queries to add data to DB (use
 """
 import json
 from contextlib import contextmanager
+from datetime import date
 
 import pymysql
 from app_config.config import ConfService
@@ -39,6 +40,14 @@ class InvalidDataError(DatabaseError):
 
 class DuplicateCredentialError(DuplicateError):
     """Single-key violation when entering a credential."""
+
+# TS5 2.4.1 WalletRelyingPartyService.status
+WRP_SERVICE_STATUS_ACTIVE = "active"
+WRP_SERVICE_STATUSES = (WRP_SERVICE_STATUS_ACTIVE, "suspended", "revoked")
+
+# TS11 4.3.3 TrustAuthority.frameworkType; isLoTE is only used with etsi_tl
+TRUST_FRAMEWORK_TYPES = ("aki", "etsi_tl", "openid_federation")
+TRUST_FRAMEWORK_TYPE_LOTE = "etsi_tl"
 
 _DUPLICATE_ERRNOS = (1062,)
 # 3819 = CHECK violation on MySQL 8, 4025 = CHECK violation on MariaDB
@@ -80,6 +89,21 @@ def serialize_json(value):
 def deserialize_json(value):
     return json.loads(value) if value else None
 
+def format_date(value):
+    """A DATE column as TS5 YYYY-MM-DD (ISO 8601-1), None when NULL."""
+    return str(value) if value else None
+
+def service_reference(identifier, service_identifier, registry_uri):
+    """TS5 2.4.14 ServiceReference."""
+    return {"identifier": identifier, "serviceIdentifier": service_identifier, "registryURI": registry_uri}
+
+def trust_authority(framework_type, value, is_lote):
+    """TS11 4.3.3 TrustAuthority; isLoTE only when it is set (etsi_tl)."""
+    obj = {"frameworkType": framework_type, "value": value}
+    if is_lote is not None:
+        obj["isLoTE"] = bool(is_lote)
+    return obj
+
 def is_claim_path(value):
     """A DCQL claims path pointer (OpenID4VP 1.0, §7): a non-empty list whose elements
     are strings, non-negative integers or null (#52). bool is not an integer here."""
@@ -91,7 +115,7 @@ def is_claim_path(value):
     )
 
 def deserialize_stored_json(value, expected_type):
-    """Decode a credential/provided attestation meta (dict) or a claim path (list).
+    """Decode a credential meta (dict) or a claim path (list).
 
     Returns (value, legacy). Rows written by old versions of /credential/create
     (path as text such as "$.address", meta as a plain string) are not JSON of
@@ -1176,7 +1200,10 @@ def get_legal_entity_id(provider_id):
                     LEFT JOIN identifier i
                         ON i.id = lei.identifier_id
 
-                    WHERE p.id = %s;
+                    WHERE p.id = %s
+
+                    -- identifier[0] is the semantic identifier of the certificates and of the ServiceReferences
+                    ORDER BY lei.id;
                     """
 
             cursor.execute(query, (provider_id,))
@@ -1983,16 +2010,19 @@ def check_supervisory_authority(id):
             connection.close()
 
 ## -wrp-insert
-def insert_wrp(provider_id, trade_name, ispsb, regristry_uri, supervisory_authority_id, user_id, cursor=None):
+def insert_wrp(provider_id, trade_name, ispsb, supervisory_authority_id, user_id, cursor=None):
+    # TS5 2.1: registryURI is provided by the Registrar (the same URI as the WRPRC registry_uri) and
+    # createdAt is the registration date.
     insert_query = "INSERT INTO wallet_relying_party (" \
     "provider_id, " \
     "trade_name, " \
     "is_psb, " \
     "registry_uri, " \
     "supervisory_authority_id, " \
+    "created_at, " \
     "user_id) " \
-    "VALUES (%s, %s, %s, %s, %s, %s)"
-    params = (provider_id, trade_name, ispsb, regristry_uri, supervisory_authority_id, user_id,)
+    "VALUES (%s, %s, %s, %s, %s, %s, %s)"
+    params = (provider_id, trade_name, ispsb, ConfService.service_url, supervisory_authority_id, date.today(), user_id,)
 
     if cursor is not None:
         cursor.execute(insert_query, params)
@@ -2019,7 +2049,12 @@ def insert_wrp(provider_id, trade_name, ispsb, regristry_uri, supervisory_author
             cursor.close()
             connection.close()
 
-def insert_wrp_service(wallet_relying_party_id, service_trade_name, service_identifier, email, phone, is_intermediary, user_id, cursor=None):
+def insert_wrp_service(wallet_relying_party_id, service_trade_name, service_identifier, email, phone, is_intermediary, user_id,
+                       status=WRP_SERVICE_STATUS_ACTIVE, cursor=None):
+    # TS5 2.4.1: email and phone are optional; createdAt is the registration date.
+    if status not in WRP_SERVICE_STATUSES:
+        raise InvalidDataError(f"Invalid Wallet Relying Party Service status {status!r}. Must be one of: {', '.join(WRP_SERVICE_STATUSES)}")
+
     insert_query = "INSERT INTO wallet_relying_party_service (" \
     "wallet_relying_party_id, " \
     "service_trade_name, " \
@@ -2027,9 +2062,12 @@ def insert_wrp_service(wallet_relying_party_id, service_trade_name, service_iden
     "email, " \
     "phone, " \
     "is_intermediary, " \
+    "status, " \
+    "created_at, " \
     "user_id) " \
-    "VALUES (%s, %s, %s, %s, %s, %s, %s)"
-    params = (wallet_relying_party_id, service_trade_name, service_identifier, email, phone, is_intermediary, user_id,)
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    params = (wallet_relying_party_id, service_trade_name, service_identifier, email, phone, is_intermediary,
+              status, date.today(), user_id,)
 
     if cursor is not None:
         cursor.execute(insert_query, params)
@@ -2088,12 +2126,15 @@ def insert_wrp_entitlement(wrp_service_id, entitlement, cursor=None):
             cursor.close()
             connection.close()
 
-def insert_wrp_intermediary(wrp_service_id, intermediary_wrp_id, cursor=None):
-    insert_query = "INSERT INTO wrp_intermediary (" \
+def insert_wrp_uses_intermediary(wrp_service_id, identifier, service_identifier, registry_uri, cursor=None):
+    """TS5 2.4.14 ServiceReference of an intermediary used by the service (may be in another registry)."""
+    insert_query = "INSERT INTO wrp_uses_intermediary (" \
     "wrp_service_id, " \
-    "intermediary_wrp_id) " \
-    "VALUES (%s, %s)"
-    params = (wrp_service_id, intermediary_wrp_id,)
+    "identifier, " \
+    "service_identifier, " \
+    "registry_uri) " \
+    "VALUES (%s, %s, %s, %s)"
+    params = (wrp_service_id, identifier, service_identifier, registry_uri,)
 
     if cursor is not None:
         cursor.execute(insert_query, params)
@@ -2109,12 +2150,80 @@ def insert_wrp_intermediary(wrp_service_id, intermediary_wrp_id, cursor=None):
             connection.commit()
 
             extra = {'code'}
-            logger.info(f"Wallet Relying Party Intermediary successfully added. New Wallet Relying Party Intermediary  ID: {cursor.lastrowid}")
+            logger.info(f"Wallet Relying Party Service uses Intermediary successfully added. New ID: {cursor.lastrowid}")
             return cursor.lastrowid
 
     except pymysql.MySQLError as e:
         extra = {'code'}
-        logger.error(f"Error inserting Wallet Relying Party Intermediary : {e}")
+        logger.error(f"Error inserting Wallet Relying Party Service uses Intermediary : {e}")
+    finally:
+        if connection:
+            cursor.close()
+            connection.close()
+
+def insert_wrp_served_wrp_service(wrp_service_id, identifier, service_identifier, registry_uri, cursor=None):
+    """TS5 2.4.14 ServiceReference of a service served by this intermediary service (may be in another registry)."""
+    insert_query = "INSERT INTO wrp_served_wrp_service (" \
+    "wrp_service_id, " \
+    "identifier, " \
+    "service_identifier, " \
+    "registry_uri) " \
+    "VALUES (%s, %s, %s, %s)"
+    params = (wrp_service_id, identifier, service_identifier, registry_uri,)
+
+    if cursor is not None:
+        cursor.execute(insert_query, params)
+        return cursor.lastrowid
+
+    try:
+        connection = conn()
+        if connection:
+            cursor = connection.cursor()
+
+            cursor.execute(insert_query, params)
+
+            connection.commit()
+
+            extra = {'code'}
+            logger.info(f"Wallet Relying Party served WRP Service successfully added. New ID: {cursor.lastrowid}")
+            return cursor.lastrowid
+
+    except pymysql.MySQLError as e:
+        extra = {'code'}
+        logger.error(f"Error inserting Wallet Relying Party served WRP Service : {e}")
+    finally:
+        if connection:
+            cursor.close()
+            connection.close()
+
+def insert_wrp_service_policy(wrp_service_id, policy_id, cursor=None):
+    """TS5 2.4.1 issuerPolicies."""
+    insert_query = "INSERT INTO wrp_service_policy (" \
+    "wrp_service_id, " \
+    "policy_id) " \
+    "VALUES (%s, %s)"
+    params = (wrp_service_id, policy_id,)
+
+    if cursor is not None:
+        cursor.execute(insert_query, params)
+        return cursor.lastrowid
+
+    try:
+        connection = conn()
+        if connection:
+            cursor = connection.cursor()
+
+            cursor.execute(insert_query, params)
+
+            connection.commit()
+
+            extra = {'code'}
+            logger.info(f"Wallet Relying Party Service - Policy successfully added. New ID: {cursor.lastrowid}")
+            return cursor.lastrowid
+
+    except pymysql.MySQLError as e:
+        extra = {'code'}
+        logger.error(f"Error inserting Wallet Relying Party Service - Policy : {e}")
     finally:
         if connection:
             cursor.close()
@@ -2250,7 +2359,6 @@ def insert_wrp_intended_use(wrp_service_id, intended_use_id, cursor=None):
 
 def _insert_wrp_service_tree(cursor, wallet_relying_party_id, svc, user_id):
     """Writes a Wallet Relying Party Service and all its child rows using the given cursor (no commit)."""
-    # isIntermediary is already normalized by the route (False when the service uses intermediaries)
     wrp_service_id = insert_wrp_service(wallet_relying_party_id, svc["serviceTradeName"], svc["serviceIdentifier"],
                                         svc["email"], svc["phone"], svc["isIntermediary"], user_id, cursor=cursor)
 
@@ -2260,8 +2368,11 @@ def _insert_wrp_service_tree(cursor, wallet_relying_party_id, svc, user_id):
     for sub_entitlement in svc["subEntitlements"]:
         insert_wrp_sub_entitlement(wrp_service_id, sub_entitlement, cursor=cursor)
 
-    for intermediary_wrp_service_id in svc["usesIntermediary"]:
-        insert_wrp_intermediary(wrp_service_id, intermediary_wrp_service_id, cursor=cursor)
+    for ref in svc["usesIntermediaries"]:
+        insert_wrp_uses_intermediary(wrp_service_id, ref["identifier"], ref["serviceIdentifier"], ref["registryURI"], cursor=cursor)
+
+    for policy_id in svc["issuerPolicies_ids"]:
+        insert_wrp_service_policy(wrp_service_id, policy_id, cursor=cursor)
 
     for uri in svc["supportURIs"]:
         insert_wrp_support_uri(wrp_service_id, uri, cursor=cursor)
@@ -2276,8 +2387,8 @@ def _insert_wrp_service_tree(cursor, wallet_relying_party_id, svc, user_id):
     for intended_use_id in svc["intendedUse_ids"]:
         insert_wrp_intended_use(wrp_service_id, intended_use_id, cursor=cursor)
 
-    for served_wrp_service_id in svc["servedWRPServices"]:
-        insert_wrp_servedwrpservices(wrp_service_id, served_wrp_service_id, cursor=cursor)
+    for ref in svc["servedWRPServices"]:
+        insert_wrp_served_wrp_service(wrp_service_id, ref["identifier"], ref["serviceIdentifier"], ref["registryURI"], cursor=cursor)
 
     return wrp_service_id
 
@@ -2290,7 +2401,7 @@ def insert_wrps_with_services_atomic(wrps, user_id):
 
     with transaction() as cursor:
         for wrp in wrps:
-            wrp_id = insert_wrp(wrp["provider_id"], wrp["tradeName"], wrp["isPSB"], wrp["registryURI"],
+            wrp_id = insert_wrp(wrp["provider_id"], wrp["tradeName"], wrp["isPSB"],
                                 wrp["supervisoryAuthority"], user_id, cursor=cursor)
             wrp_service_ids = []
 
@@ -2387,8 +2498,9 @@ def delete_wrp_provided_attestion(wrp_service_id, provided_attestation_ids):
             cursor.close()
             connection.close()
             
-def delete_wrp_intermediary(wrp_service_id, intermediary_wrp_ids):
-    if not intermediary_wrp_ids:
+def delete_wrp_uses_intermediary(wrp_service_id, refs):
+    """Removes ServiceReferences (dicts with identifier, serviceIdentifier, registryURI) from usesIntermediaries."""
+    if not refs:
         return 0
 
     try:
@@ -2396,13 +2508,15 @@ def delete_wrp_intermediary(wrp_service_id, intermediary_wrp_ids):
         if connection:
             cursor = connection.cursor()
 
-            placeholders = ','.join(['%s'] * len(intermediary_wrp_ids))
+            conditions = " OR ".join(["(identifier = %s AND service_identifier = %s AND registry_uri = %s)"] * len(refs))
 
-            delete_query = "DELETE FROM wrp_intermediary " \
+            delete_query = "DELETE FROM wrp_uses_intermediary " \
                 "WHERE wrp_service_id = %s " \
-                f"AND intermediary_wrp_id IN ({placeholders})"
+                f"AND ({conditions})"
 
-            params = [wrp_service_id] + intermediary_wrp_ids
+            params = [wrp_service_id]
+            for ref in refs:
+                params.extend([ref["identifier"], ref["serviceIdentifier"], ref["registryURI"]])
 
             cursor.execute(delete_query, params)
 
@@ -2411,46 +2525,14 @@ def delete_wrp_intermediary(wrp_service_id, intermediary_wrp_ids):
             deleted_count = cursor.rowcount
 
             extra = {'code'}
-            logger.info(f"Wrp Service intermediary Wrp associations removed successfully. Rows affected: {deleted_count}")
+            logger.info(f"Wrp Service uses Intermediary associations removed successfully. Rows affected: {deleted_count}")
 
             return deleted_count
 
     except pymysql.MySQLError as e:
         extra = {'code'}
-        logger.error(f"Error deleting Wrp intermediary Wrp associations: {e}")
+        logger.error(f"Error deleting Wrp Service uses Intermediary associations: {e}")
 
-    finally:
-        if connection:
-            cursor.close()
-            connection.close()
-
-def insert_wrp_servedwrpservices(wrp_service_id, servedWRPServices, cursor=None):
-    insert_query = "INSERT INTO wrp_servedwrpservices (" \
-    "wrp_service_id, " \
-    "servedWRPServices) " \
-    "VALUES (%s, %s)"
-    params = (wrp_service_id, servedWRPServices,)
-
-    if cursor is not None:
-        cursor.execute(insert_query, params)
-        return cursor.lastrowid
-
-    try:
-        connection = conn()
-        if connection:
-            cursor = connection.cursor()
-
-            cursor.execute(insert_query, params)
-            
-            connection.commit()
-            
-            extra = {'code'} 
-            logger.info(f"Wallet Relying Party served WRP Services successfully added. New Wallet Relying Party served WRP Services  ID: {cursor.lastrowid}")
-            return cursor.lastrowid
-
-    except pymysql.MySQLError as e:
-        extra = {'code'} 
-        logger.error(f"Error inserting Wallet Relying Party served WRP Services : {e}")
     finally:
         if connection:
             cursor.close()
@@ -2502,6 +2584,8 @@ def get_wrp(user_id):
                     wrp.is_psb,
                     wrp.registry_uri,
                     wrp.supervisory_authority_id,
+                    wrp.created_at,
+                    wrp.revoked_at,
 
                     sa.name,
                     sa.country,
@@ -2512,7 +2596,11 @@ def get_wrp(user_id):
                     wrps.id,
                     wrps.service_trade_name,
                     wrps.service_identifier,
-                    wrps.is_intermediary
+                    wrps.is_intermediary,
+                    wrps.status,
+                    wrps.created_at,
+                    wrps.suspended_at,
+                    wrps.revoked_at
 
                 FROM wallet_relying_party wrp
 
@@ -2541,10 +2629,11 @@ def get_wrp(user_id):
 
             for (
                 wrp_id, provider_id, trade_name,
-                is_psb, registry_uri, sa_id,
+                is_psb, registry_uri, sa_id, wrp_created_at, wrp_revoked_at,
                 sa_name, sa_country,
                 sa_email, sa_phone, sa_form,
-                wrps_id, wrps_service_trade_name, wrps_service_identifier, wrps_is_intermediary
+                wrps_id, wrps_service_trade_name, wrps_service_identifier, wrps_is_intermediary,
+                wrps_status, wrps_created_at, wrps_suspended_at, wrps_revoked_at
             ) in rows:
 
                 if wrp_id not in result:
@@ -2554,6 +2643,8 @@ def get_wrp(user_id):
                         "trade_name": trade_name,
                         "isPSB": bool(is_psb),
                         "registryURI": registry_uri,
+                        "createdAt": format_date(wrp_created_at),
+                        "revokedAt": format_date(wrp_revoked_at),
 
                         "SupervisoryAuthority": None,
                         "wallet_relying_party_service": []
@@ -2589,7 +2680,11 @@ def get_wrp(user_id):
                         "wrp_service_id": wrps_id,
                         "serviceTradeName": wrps_service_trade_name,
                         "serviceIdentifier": wrps_service_identifier,
-                        "isIntermediary": bool(wrps_is_intermediary)
+                        "isIntermediary": bool(wrps_is_intermediary),
+                        "status": wrps_status,
+                        "createdAt": format_date(wrps_created_at),
+                        "suspendedAt": format_date(wrps_suspended_at),
+                        "revokedAt": format_date(wrps_revoked_at)
                     }
 
                     if service not in wrp["wallet_relying_party_service"]:
@@ -2647,6 +2742,12 @@ def get_wrp_service(user_id):
                     wrps.service_trade_name,
                     wrps.service_identifier,
                     wrps.is_intermediary,
+                    wrps.email,
+                    wrps.phone,
+                    wrps.status,
+                    wrps.created_at,
+                    wrps.suspended_at,
+                    wrps.revoked_at,
 
                     wrp.id,
                     wrp.provider_id,
@@ -2655,7 +2756,9 @@ def get_wrp_service(user_id):
                     su.uri,
                     we.entitlement,
 
-                    wi.intermediary_wrp_id,
+                    wui.identifier,
+                    wui.service_identifier,
+                    wui.registry_uri,
 
                     mls.lang,
                     mls.content,
@@ -2665,10 +2768,21 @@ def get_wrp_service(user_id):
 
                     pa.id,
                     pa.format,
-                    pa.meta,
+                    pa.type,
+
+                    pata.framework_type,
+                    pata.value,
+                    pata.is_lote,
 
                     wse.sub_entitlement,
-                    wssv.servedWRPServices
+
+                    wsws.identifier,
+                    wsws.service_identifier,
+                    wsws.registry_uri,
+
+                    pol.id,
+                    pol.policy_uri,
+                    pol.type
 
                 FROM wallet_relying_party_service wrps
 
@@ -2681,8 +2795,8 @@ def get_wrp_service(user_id):
                 LEFT JOIN wrp_entitlement we
                     ON we.wrp_service_id = wrps.id
 
-                LEFT JOIN wrp_intermediary wi
-                    ON wi.wrp_service_id = wrps.id
+                LEFT JOIN wrp_uses_intermediary wui
+                    ON wui.wrp_service_id = wrps.id
 
                 LEFT JOIN wrp_srv_description wsd
                     ON wsd.wrp_service_id = wrps.id
@@ -2702,11 +2816,20 @@ def get_wrp_service(user_id):
                 LEFT JOIN provided_attestation pa
                     ON pa.id = wpa.provided_attestation_id
 
+                LEFT JOIN provided_attestation_trusted_authority pata
+                    ON pata.provided_attestation_id = pa.id
+
                 LEFT JOIN wrp_sub_entitlement wse
                     ON wse.wrp_service_id = wrps.id
 
-                LEFT JOIN wrp_servedwrpservices wssv
-                    ON wssv.wrp_service_id = wrps.id
+                LEFT JOIN wrp_served_wrp_service wsws
+                    ON wsws.wrp_service_id = wrps.id
+
+                LEFT JOIN wrp_service_policy wsp
+                    ON wsp.wrp_service_id = wrps.id
+
+                LEFT JOIN policy pol
+                    ON pol.id = wsp.policy_id
 
                 WHERE wrp.user_id = %s;
                 """
@@ -2718,13 +2841,17 @@ def get_wrp_service(user_id):
 
             for (
                 wrps_id, wrps_service_trade_name, wrps_service_identifier, wrps_isIntermediary,
+                wrps_email, wrps_phone, wrps_status, wrps_created_at, wrps_suspended_at, wrps_revoked_at,
                 wrp_id, wrp_provider_id, wrp_trade_name,
                 support_uri, entitlement,
-                intermediary_id,
+                uses_identifier, uses_service_identifier, uses_registry_uri,
                 lang, content,
                 iu_id, iu_intended_use_identifier,
-                pa_id, pa_format, pa_meta,
-                sub_entitlement, served_wrp_service_id
+                pa_id, pa_format, pa_type,
+                ta_framework_type, ta_value, ta_is_lote,
+                sub_entitlement,
+                served_identifier, served_service_identifier, served_registry_uri,
+                pol_id, policy_uri, policy_type
             ) in rows:
 
                 if wrps_id not in result:
@@ -2733,6 +2860,12 @@ def get_wrp_service(user_id):
                         "wrp_service_trade_name": wrps_service_trade_name,
                         "wrp_service_identifier": wrps_service_identifier,
                         "wrp_service_isIntermediary": bool(wrps_isIntermediary),
+                        "email": wrps_email,
+                        "phone": wrps_phone,
+                        "status": wrps_status,
+                        "createdAt": format_date(wrps_created_at),
+                        "suspendedAt": format_date(wrps_suspended_at),
+                        "revokedAt": format_date(wrps_revoked_at),
                         "wrp_id": wrp_id,
                         "wrp_provider_id": wrp_provider_id,
                         "wrp_trade_name": wrp_trade_name,
@@ -2740,11 +2873,12 @@ def get_wrp_service(user_id):
                         "supportURI": [],
                         "entitlements": [],
                         "srvDescription": [],
-                        "usesIntermediary": [],
+                        "usesIntermediaries": [],
 
                         "intendedUses": [],
 
                         "provides_attestations": [],
+                        "issuerPolicies": [],
 
                         "subEntitlements": [],
                         "servedWRPServices": []
@@ -2760,9 +2894,11 @@ def get_wrp_service(user_id):
                 if entitlement and entitlement not in wrp["entitlements"]:
                     wrp["entitlements"].append(entitlement)
 
-                # intermediary
-                if intermediary_id and intermediary_id not in wrp["usesIntermediary"]:
-                    wrp["usesIntermediary"].append(intermediary_id)
+                # usesIntermediaries (TS5 2.4.14 ServiceReference)
+                if uses_identifier:
+                    obj = service_reference(uses_identifier, uses_service_identifier, uses_registry_uri)
+                    if obj not in wrp["usesIntermediaries"]:
+                        wrp["usesIntermediaries"].append(obj)
 
                 # srvDescription
                 if lang and content:
@@ -2780,24 +2916,42 @@ def get_wrp_service(user_id):
                     if obj not in wrp["intendedUses"]:
                         wrp["intendedUses"].append(obj)
 
-                # Provided Attestation
+                # Provided Attestation (TS5 2.4.8) and its trustedAuthorities
                 if pa_id:
-                    obj = {
-                        "id": pa_id,
-                        "format": pa_format,
-                        "meta": pa_meta
-                    }
+                    attestation = next((pa for pa in wrp["provides_attestations"] if pa["id"] == pa_id), None)
+                    if attestation is None:
+                        attestation = {
+                            "id": pa_id,
+                            "format": pa_format,
+                            "type": pa_type,
+                            "trustedAuthorities": []
+                        }
+                        wrp["provides_attestations"].append(attestation)
 
-                    if obj not in wrp["provides_attestations"]:
-                        wrp["provides_attestations"].append(obj)
+                    if ta_framework_type:
+                        obj = trust_authority(ta_framework_type, ta_value, ta_is_lote)
+                        if obj not in attestation["trustedAuthorities"]:
+                            attestation["trustedAuthorities"].append(obj)
+
+                # issuerPolicies
+                if pol_id:
+                    obj = {
+                        "policy_id": pol_id,
+                        "policyURI": policy_uri,
+                        "type": policy_type
+                    }
+                    if obj not in wrp["issuerPolicies"]:
+                        wrp["issuerPolicies"].append(obj)
 
                 # sub entitlements
                 if sub_entitlement and sub_entitlement not in wrp["subEntitlements"]:
                     wrp["subEntitlements"].append(sub_entitlement)
 
-                # served WRP Services
-                if served_wrp_service_id and served_wrp_service_id not in wrp["servedWRPServices"]:
-                    wrp["servedWRPServices"].append(served_wrp_service_id)
+                # servedWRPServices (TS5 2.4.14 ServiceReference)
+                if served_identifier:
+                    obj = service_reference(served_identifier, served_service_identifier, served_registry_uri)
+                    if obj not in wrp["servedWRPServices"]:
+                        wrp["servedWRPServices"].append(obj)
 
 
             return list(result.values())
@@ -2834,8 +2988,6 @@ def get_wrp_service_id(wrp_service_id):
                     su.uri,
                     we.entitlement,
 
-                    wi.intermediary_wrp_id,
-
                     mls.lang,
                     mls.content,
 
@@ -2844,7 +2996,7 @@ def get_wrp_service_id(wrp_service_id):
 
                     pa.id,
                     pa.format,
-                    pa.meta
+                    pa.type
 
                 FROM wallet_relying_party_service wrps
 
@@ -2856,9 +3008,6 @@ def get_wrp_service_id(wrp_service_id):
 
                 LEFT JOIN wrp_entitlement we
                     ON we.wrp_service_id = wrps.id
-
-                LEFT JOIN wrp_intermediary wi
-                    ON wi.wrp_service_id = wrps.id
 
                 LEFT JOIN wrp_srv_description wsd
                     ON wsd.wrp_service_id = wrps.id
@@ -2890,10 +3039,9 @@ def get_wrp_service_id(wrp_service_id):
                 wrps_id, wrps_service_trade_name, wrps_service_identifier, wrps_isIntermediary,
                 wrp_id, wrp_provider_id, wrp_trade_name,
                 support_uri, entitlement,
-                intermediary_id,
                 lang, content,
                 iu_id, iu_intended_use_identifier,
-                pa_id, pa_format, pa_meta
+                pa_id, pa_format, pa_type
             ) in rows:
 
                 if wrps_id not in result:
@@ -2909,7 +3057,6 @@ def get_wrp_service_id(wrp_service_id):
                         "supportURI": [],
                         "entitlements": [],
                         "srvDescription": [],
-                        "usesIntermediary": [],
 
                         "intendedUses": [],
 
@@ -2925,10 +3072,6 @@ def get_wrp_service_id(wrp_service_id):
                 # entitlements
                 if entitlement and entitlement not in wrp["entitlements"]:
                     wrp["entitlements"].append(entitlement)
-
-                # intermediary
-                if intermediary_id and intermediary_id not in wrp["usesIntermediary"]:
-                    wrp["usesIntermediary"].append(intermediary_id)
 
                 # srvDescription
                 if lang and content:
@@ -2946,21 +3089,14 @@ def get_wrp_service_id(wrp_service_id):
                     if obj not in wrp["intendedUses"]:
                         wrp["intendedUses"].append(obj)
 
-                # Provided Attestation (signed into the WRPRC: a legacy row is never signed, #51)
+                # Provided Attestation (TS5 2.4.8): the WRPRC builds its ETSI TS 119 475 meta from format + type
                 if pa_id is not None:
-                    meta, legacy = deserialize_stored_json(pa_meta, dict)
-                    if legacy:
-                        raise InvalidDataError(
-                            f"Provided attestation {pa_id}: meta is stored in a legacy format ({pa_meta!r}); "
-                            f"it must be a JSON object. Update the provided attestation before issuing a certificate."
-                        )
                     obj = {
-                        "format": pa_format, 
-                        "meta": meta
+                        "format": pa_format,
+                        "type": pa_type
                     }
                     if obj not in wrp["provides_attestations"]:
                         wrp["provides_attestations"].append(obj)
-
 
             return list(result.values())
 
@@ -3002,36 +3138,6 @@ def check_wrp_service(id):
             cursor.close()
             connection.close()
             
-def get_wrp_intermediary(intermediary_wrp_id):
-    try:
-        connection = conn()
-        if connection:
-            cursor = connection.cursor()
-
-            query = """
-                SELECT 
-                    wrpi.wrp_service_id
-
-                FROM wrp_intermediary wrpi
-
-                WHERE wrpi.intermediary_wrp_id = %s;
-                """
-            
-            cursor.execute(query, (intermediary_wrp_id))
-            row = cursor.fetchone()
-            if row:
-                return row
-            else:
-                return []
-
-    except pymysql.MySQLError as e:
-        logger.error(f"Error: {e}")
-        return []
-    finally:
-        if connection:
-            cursor.close()
-            connection.close()
- 
 def get_wrp_id(wrp_id):
     try:
         connection = conn()
@@ -3157,185 +3263,15 @@ def get_wrps_intended_use(intended_use_id):
             cursor.close()
             connection.close()
 
-def get_wrp_intended_id(intended_use_id):
-    try:
-        connection = conn()
-        if connection:
-            cursor = connection.cursor()
-
-            query = """
-                SELECT 
-                    wrp.id,
-                    wrp.provider_id,
-                    wrp.trade_name,
-                    wrp.is_psb,
-                    wrp.registry_uri,
-                    wrps.is_intermediary,
-                    wrp.supervisory_authority_id,
-
-                    su.uri,
-                    we.entitlement,
-
-                    wi.intermediary_wrp_id,
-
-                    mls.lang,
-                    mls.content,
-
-                    sa.name,
-                    sa.country,
-                    sae.email,
-                    sap.phone,
-                    saf.formURI,
-
-                    pa.id,
-                    pa.format,
-                    pa.meta
-
-                FROM wallet_relying_party wrp
-
-                JOIN wallet_relying_party_service wrps
-                    ON wrps.wallet_relying_party_id = wrp.id
-
-                LEFT JOIN wrp_intended_use wiu
-                    ON wiu.wrp_service_id = wrps.id
-
-                LEFT JOIN wrp_support_uri su
-                    ON su.wrp_service_id = wrps.id
-
-                LEFT JOIN wrp_entitlement we
-                    ON we.wrp_service_id = wrps.id
-
-                LEFT JOIN wrp_intermediary wi
-                    ON wi.wrp_service_id = wrps.id
-
-                LEFT JOIN wrp_srv_description wsd
-                    ON wsd.wrp_service_id = wrps.id
-
-                LEFT JOIN multilanguage_string mls
-                    ON mls.id = wsd.mls_id
-
-                LEFT JOIN supervisory_authority sa
-                    ON sa.id = wrp.supervisory_authority_id
-
-                LEFT JOIN supervisory_authority_email sae
-                    ON sae.authority_id = sa.id
-
-                LEFT JOIN supervisory_authority_phone sap
-                    ON sap.authority_id = sa.id
-
-                LEFT JOIN supervisory_authority_formuri saf
-                    ON saf.authority_id = sa.id
-                    
-                LEFT JOIN wrp_provided_attestation wpa
-                    ON wpa.wrp_service_id = wrps.id
-                    
-                LEFT JOIN provided_attestation pa
-                    ON wpa.provided_attestation_id = pa.id
-
-                WHERE wiu.intended_use_id = %s;
-                """
-            
-            cursor.execute(query, (intended_use_id,))
-            rows = cursor.fetchall()
-
-            result = {}
-
-            for (
-                wrp_id, provider_id, trade_name,
-                is_psb, registry_uri, is_intermediary, sa_id,
-                support_uri, entitlement,
-                intermediary_id,
-                lang, content,
-                sa_name, sa_country,
-                sa_email, sa_phone, sa_form,
-                pa_id, pa_format, pa_meta
-            ) in rows:
-
-                if wrp_id not in result:
-                    result[wrp_id] = {
-                        "wrp_id": wrp_id,
-                        "trade_name": trade_name,
-                        "isPSB": bool(is_psb),
-                        "registryURI": registry_uri,
-                        "isIntermediary": bool(is_intermediary),
-                        "provider_id": provider_id,
-
-                        "supportURI": [],
-                        "entitlements": [],
-                        "srvDescription": [],
-                        "usesIntermediary": [],
-
-                        "provides_attestations": [],
-
-                        "SupervisoryAuthority": None
-                    }
-
-                wrp = result[wrp_id]
-
-                # supportURI
-                if support_uri and support_uri not in wrp["supportURI"]:
-                    wrp["supportURI"].append(support_uri)
-
-                # entitlements
-                if entitlement and entitlement not in wrp["entitlements"]:
-                    wrp["entitlements"].append(entitlement)
-
-                # intermediary
-                if intermediary_id and intermediary_id not in wrp["usesIntermediary"]:
-                    wrp["usesIntermediary"].append(intermediary_id)
-
-                # srvDescription
-                if lang and content:
-                    obj = {"lang": lang, "value": content}
-                    if obj not in wrp["srvDescription"]:
-                        wrp["srvDescription"].append(obj)
-
-                # Supervisory Authority
-                if sa_name:
-                    if wrp["SupervisoryAuthority"] is None:
-                        wrp["SupervisoryAuthority"] = {
-                            "name": sa_name,
-                            "country": sa_country,
-                            "email": [],
-                            "phone": [],
-                            "formURI": []
-                        }
-
-                    sa = wrp["SupervisoryAuthority"]
-
-                    if sa_email and sa_email not in sa["email"]:
-                        sa["email"].append(sa_email)
-
-                    if sa_phone and sa_phone not in sa["phone"]:
-                        sa["phone"].append(sa_phone)
-
-                    if sa_form and sa_form not in sa["formURI"]:
-                        sa["formURI"].append(sa_form)
-
-                if pa_id:
-                    obj = {
-                        "format": pa_format, 
-                        "meta": deserialize_json(pa_meta)
-                    }
-                    if obj not in wrp["provides_attestations"]:
-                        wrp["provides_attestations"].append(obj)
-            return list(result.values())
-    except pymysql.MySQLError as e:
-        logger.error(f"Error: {e}")
-        return []
-    finally:
-        if connection:
-            cursor.close()
-            connection.close()
-
 ### -provided attestation-insert
-def insert_provided_attestation(format, meta, user_id, cursor=None):
+def insert_provided_attestation(format, type, user_id, cursor=None):
+    """TS5 2.4.8 ProvidedAttestation: format and type (a URI, or the format's type such as vct or doctype)."""
     insert_query = "INSERT INTO provided_attestation (" \
     "format, " \
-    "meta, " \
+    "type, " \
     "user_id) " \
     "VALUES (%s, %s, %s)"
-    params = (format, meta, user_id)
+    params = (format, type, user_id)
 
     if cursor is not None:
         cursor.execute(insert_query, params)
@@ -3362,6 +3298,41 @@ def insert_provided_attestation(format, meta, user_id, cursor=None):
             cursor.close()
             connection.close()
 
+def insert_provided_attestation_trusted_authority(provided_attestation_id, framework_type, value, is_lote, cursor=None):
+    """TS11 4.3.3 TrustAuthority of a provided attestation (is_lote: None unless framework_type is etsi_tl)."""
+    insert_query = "INSERT INTO provided_attestation_trusted_authority (" \
+    "provided_attestation_id, " \
+    "framework_type, " \
+    "value, " \
+    "is_lote) " \
+    "VALUES (%s, %s, %s, %s)"
+    params = (provided_attestation_id, framework_type, value, is_lote)
+
+    if cursor is not None:
+        cursor.execute(insert_query, params)
+        return cursor.lastrowid
+
+    try:
+        connection = conn()
+        if connection:
+            cursor = connection.cursor()
+
+            cursor.execute(insert_query, params)
+
+            connection.commit()
+
+            extra = {'code'}
+            logger.info(f"Provided Attestation Trusted Authority successfully added. New ID: {cursor.lastrowid}")
+            return cursor.lastrowid
+
+    except pymysql.MySQLError as e:
+        extra = {'code'}
+        logger.error(f"Error inserting Provided Attestation Trusted Authority : {e}")
+    finally:
+        if connection:
+            cursor.close()
+            connection.close()
+
 ## -provided attestation-get
 def get_provided_attestation(user_id):
     try:
@@ -3373,29 +3344,35 @@ def get_provided_attestation(user_id):
                 SELECT
                     pa.id,
                     pa.format,
-                    pa.meta
+                    pa.type,
+                    pata.framework_type,
+                    pata.value,
+                    pata.is_lote
                 FROM provided_attestation pa
+                LEFT JOIN provided_attestation_trusted_authority pata
+                    ON pata.provided_attestation_id = pa.id
                 WHERE pa.user_id = %s
+                ORDER BY pa.id, pata.id
             """
 
             cursor.execute(query, (user_id,))
             rows = cursor.fetchall()
 
-            result = []
+            result = {}
 
-            for pa_id, format_, meta in rows:
-                meta_value, legacy = deserialize_stored_json(meta, dict)
-                attestation = {
-                    "provided_attestation_id": pa_id,
-                    "format": format_,
-                    "meta": meta_value
-                }
-                if legacy:
-                    logger.warning(f"Provided attestation {pa_id}: meta stored in a legacy format")
-                    attestation["legacy"] = True
-                result.append(attestation)
+            for pa_id, format_, type_, ta_framework_type, ta_value, ta_is_lote in rows:
+                if pa_id not in result:
+                    result[pa_id] = {
+                        "provided_attestation_id": pa_id,
+                        "format": format_,
+                        "type": type_,
+                        "trustedAuthorities": []
+                    }
 
-            return result
+                if ta_framework_type:
+                    result[pa_id]["trustedAuthorities"].append(trust_authority(ta_framework_type, ta_value, ta_is_lote))
+
+            return list(result.values())
 
     except pymysql.MySQLError as e:
         logger.error(f"Error: {e}")
@@ -4137,8 +4114,8 @@ def get_wrp_intendedUse(wrp_service_id):
             cursor.close()
             connection.close()
 
-def check_wrp_intermediary(intermediary_wrp_service_id):
-    """Returns True if the Wallet Relying Party Service is flagged as intermediary, False if not, None if it does not exist."""
+def check_wrp_uses_intermediary(wrp_service_id, identifier, service_identifier, registry_uri):
+    """Returns the row if the service already uses this intermediary (TS5 2.4.14 ServiceReference), [] otherwise."""
     try:
         connection = conn()
         if connection:
@@ -4146,44 +4123,17 @@ def check_wrp_intermediary(intermediary_wrp_service_id):
 
             query = """
                 SELECT
-                    wrps.is_intermediary
+                    wui.id
 
-                FROM wallet_relying_party_service wrps
+                FROM wrp_uses_intermediary wui
 
-                WHERE wrps.id = %s;
+                WHERE wui.wrp_service_id = %s
+                  AND wui.identifier = %s
+                  AND wui.service_identifier = %s
+                  AND wui.registry_uri = %s;
             """
 
-            cursor.execute(query, (intermediary_wrp_service_id,))
-            row = cursor.fetchone()
-            if row:
-                return bool(row[0])
-            return None
-
-    except pymysql.MySQLError as e:
-        logger.error(f"Error: {e}")
-        return None
-    finally:
-        if connection:
-            cursor.close()
-            connection.close()
-
-def check_wrp_intermediary_with_wpr(wrp_service_id, intermediary_wrp_service_id):
-    """Returns the row if the service already uses this intermediary, [] otherwise."""
-    try:
-        connection = conn()
-        if connection:
-            cursor = connection.cursor()
-
-            query = """
-                SELECT
-                    wrpi.intermediary_wrp_id
-
-                FROM wrp_intermediary wrpi
-
-                WHERE wrpi.intermediary_wrp_id = %s AND wrpi.wrp_service_id = %s;
-            """
-
-            cursor.execute(query, (intermediary_wrp_service_id, wrp_service_id))
+            cursor.execute(query, (wrp_service_id, identifier, service_identifier, registry_uri))
             row = cursor.fetchone()
             if row:
                 return row
@@ -4550,7 +4500,7 @@ def search_wrp_public(
 
                 pol.policy_uri,
 
-                wi.intermediary_wrp_id,
+                wui.id,
 
                 pa.format
 
@@ -4577,8 +4527,8 @@ def search_wrp_public(
             LEFT JOIN policy pol
                 ON pol.id = pp.policy_id
 
-            LEFT JOIN wrp_intermediary wi
-                ON wi.wrp_service_id = wrps.id
+            LEFT JOIN wrp_uses_intermediary wui
+                ON wui.wrp_service_id = wrps.id
 
             LEFT JOIN wrp_provided_attestation wrppa
                 ON wrppa.wrp_service_id = wrps.id
@@ -4672,7 +4622,7 @@ def search_wrp_public(
                     AND wrp.id IN (
                         SELECT s.wallet_relying_party_id
                         FROM wallet_relying_party_service s
-                        JOIN wrp_intermediary wi2 ON wi2.wrp_service_id = s.id
+                        JOIN wrp_uses_intermediary wui2 ON wui2.wrp_service_id = s.id
                     )
                 """
             else:
@@ -4680,7 +4630,7 @@ def search_wrp_public(
                     AND wrp.id NOT IN (
                         SELECT s.wallet_relying_party_id
                         FROM wallet_relying_party_service s
-                        JOIN wrp_intermediary wi2 ON wi2.wrp_service_id = s.id
+                        JOIN wrp_uses_intermediary wui2 ON wui2.wrp_service_id = s.id
                         WHERE s.wallet_relying_party_id IS NOT NULL
                     )
                 """
@@ -4728,7 +4678,7 @@ def search_wrp_public(
             content,
             entitlement_val,
             policy_uri,
-            intermediary_id,
+            uses_intermediary_id,
             attestation_format
         ) in rows:
 
@@ -4766,7 +4716,7 @@ def search_wrp_public(
                 wrp["policyURI"] = policy_uri
 
             # usesIntermediary
-            if intermediary_id:
+            if uses_intermediary_id:
                 wrp["usesIntermediary"] = True
 
             # providesAttestations

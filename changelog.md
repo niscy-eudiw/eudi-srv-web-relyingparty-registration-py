@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Changed
+- Data model updated to TS5 1.6.1 (WRP Service lifecycle, ServiceReference, issuerPolicies, ProvidedAttestation `type` + `trustedAuthorities`). Existing databases must run `app/migrations/ts5_1_6_migration.sql` (MariaDB 10.6+, back up first, pass `@registry_uri` on the command line); new databases are created by `app/relying_party_reg.sql`. Breaking changes:
+  - Wallet Relying Party: new `createdAt` / `revokedAt`. `registryURI` is set by the Registrar to `SERVICE_URL` (the WRPRC `registry_uri`); a `registryURI` in `/wallet_rp/create` is ignored.
+  - Wallet Relying Party Service: new `status` (`active`, `suspended`, `revoked`; new services are `active`), `createdAt`, `suspendedAt`, `revokedAt`. `email`, `phone` and `supportURIs` are optional, but at least one of them is required. `serviceIdentifier` is unique within the Wallet Relying Party (409 if already used, 400 if repeated in the request).
+  - `usesIntermediary` (ids) is now `usesIntermediaries`, and `servedWRPServices` holds ServiceReferences (`identifier`, `serviceIdentifier`, `registryURI`) instead of local service ids; the referenced service may be in another registry. `isIntermediary: true` with `usesIntermediaries` is now rejected (400) instead of being stored as false, and `servedWRPServices` is only accepted when `isIntermediary` is true. `/wallet_rp_service/update_uses_intermediary` and `/wallet_rp_service/remove_uses_intermediary` take `usesIntermediaries` instead of `uses_intermediary_ids`.
+  - New `issuerPolicies_ids` in the service (issuerPolicies, Wallet Relying Party policy types).
+  - Provided attestation: `meta` replaced by `type` (scheme URI, or vct / doctype) and optional `trustedAuthorities` (TS11 4.3.3) in `/provided_attestation/create` and `/provided_attestation/list`; there are no legacy provided attestation rows anymore. The WRPRC `provides_attestations` keeps the ETSI TS 119 475 `{format, meta}` form, built from the type for `dc+sd-jwt` and `mso_mdoc`; other formats answer 422.
+  - `/intended_use/certificate(_error)` with `intermediary_id`: the intermediary must be an intermediary service listed in the service's `usesIntermediaries`.
+  - `/wallet_rp/certificate(_error)` answer 400 when the service has no support URI (needed in the WRPAC); they no longer answer 422.
 - The `intermediary` object of the WRPRC now uses `name` instead of `sname` for the intermediary's name (EC errata #679). Breaking change for consumers that read `intermediary.sname`.
 - The Management CA environment variable is now `MANAGEMENT_CA` in the code and in `docker/docker-compose.yml` (the code read `managementCA` and the compose file set `MANAGMENT_CA`). Breaking change: deployments must rename the variable.
 - README: new Deploy section (files to copy by hand, database creation, required environment variables); `EJBCA_URL` corrected to `CA_HOST`.

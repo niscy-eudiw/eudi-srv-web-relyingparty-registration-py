@@ -1,10 +1,13 @@
-"""Rows stored by old versions of /credential/create and /provided_attestation/create (#51).
+"""Rows stored by old versions of /credential/create (#51).
 
-Old versions stored claim.path and credential/provided_attestation.meta as given
-(e.g. path "$.address", meta "pid"), not as JSON arrays/objects. The lists must
-return them as stored, marked "legacy", without failing the whole list; the
-access certificate (WRPAC) routes must refuse them with a 422. The registration
-certificate (WRPRC) cases are in test_intended_use_certificate.py.
+Old versions stored claim.path and credential.meta as given (e.g. path "$.address",
+meta "pid"), not as JSON arrays/objects. The lists must return them as stored,
+marked "legacy", without failing the whole list. The registration certificate
+(WRPRC) cases are in test_intended_use_certificate.py.
+
+provided_attestation.meta no longer exists (TS5 1.6.1: format + type, converted by
+ts5_1_6_migration.sql), so provided attestations have no legacy rows: the access
+certificate (WRPAC) cases below only check that the service rows are read.
 
 The database connection is mocked: the cursor returns the rows of the query.
 The WRPAC success case reuses the EJBCA mocks of test_ejbca_deploy_config.py.
@@ -212,38 +215,22 @@ def test_list_claim_marks_a_legacy_path(client, db_rows, legacy_path):
     ]
 
 
-# --- /provided_attestation/list -------------------------------------------------
-
-@pytest.mark.parametrize("legacy_meta", LEGACY_METAS)
-def test_provided_attestation_list_marks_a_legacy_meta(client, db_rows, legacy_meta):
-    db_rows.extend([
-        (1, "dc+sd-jwt", json.dumps(PID_META)),
-        (2, "dc+sd-jwt", legacy_meta),
-    ])
-
-    assert listed(client, "/provided_attestation/list", "provided_attestation") == [
-        {"provided_attestation_id": 1, "format": "dc+sd-jwt", "meta": PID_META},
-        {"provided_attestation_id": 2, "format": "dc+sd-jwt", "meta": legacy_meta, "legacy": True},
-    ]
-
-
 # --- WRPAC: /wallet_rp/certificate(_error) ---------------------------------------
 
-def wrp_service_row(pa_meta, pa_id=61, pa_format="dc+sd-jwt"):
+def wrp_service_row(pa_type, pa_id=61, pa_format="dc+sd-jwt", support_uri="https://rp.test/support"):
     """A get_wrp_service_id row of service 21 with provided attestation pa_id
     (None: no provided attestation, the LEFT JOIN gives pa.* NULL)."""
     return (
         21, "Test Service", "svc-1", 0,
         31, 41, "Test WRP",
-        "https://rp.test/support", "https://uri.etsi.org/19475/Entitlement/Service_Provider",
-        None,
+        support_uri, "https://uri.etsi.org/19475/Entitlement/Service_Provider",
         "en", "A test service",
         None, None,
-        pa_id, pa_format, pa_meta,
+        pa_id, pa_format, pa_type,
     )
 
 
-def test_wrp_service_without_provided_attestations_is_not_legacy(db_rows):
+def test_wrp_service_without_provided_attestations(db_rows):
     db_rows.append(wrp_service_row(None, pa_id=None, pa_format=None))
 
     [service] = models.get_wrp_service_id(21)
@@ -263,31 +250,29 @@ def test_wrpac_without_provided_attestations_is_issued(
     assert key is not None and leaf is not None
 
 
-@pytest.mark.parametrize("route, extra", [
-    ("/wallet_rp/certificate", {}),
-    ("/wallet_rp/certificate_error", {"error_type": "invalid_signature"}),
-])
-@pytest.mark.parametrize("legacy_meta", ["pid", "42"])
-def test_wrpac_with_a_legacy_provided_attestation_is_422(client, db_rows, monkeypatch, route, extra, legacy_meta):
-    db_rows.append(wrp_service_row(legacy_meta))
+def test_wrp_service_provided_attestation_is_format_and_type(db_rows):
+    db_rows.append(wrp_service_row("urn:eudi:pid:1"))
+
+    [service] = models.get_wrp_service_id(21)
+
+    assert service["provides_attestations"] == [{"format": "dc+sd-jwt", "type": "urn:eudi:pid:1"}]
+
+
+@pytest.mark.parametrize("route, extra_body", CERTIFICATE_ROUTES)
+def test_wrpac_without_support_uri_is_400(route, extra_body, client, fake_db, db_rows, monkeypatch):
+    """TS5 2.4.1: supportURI is optional (email or phone), but the WRPAC needs it."""
+    monkeypatch.setattr(models, "get_wrp_service_id", REAL_GET_WRP_SERVICE_ID)
+    db_rows.append(wrp_service_row(None, pa_id=None, pa_format=None, support_uri=None))
 
     def must_not_be_called(*args):
         raise AssertionError("the certificate must not be built")
 
     monkeypatch.setattr(models, "get_wrp_id", must_not_be_called)
 
-    body = {"hash_pid": "hash-pid", "wrp_service_id": 21, "password": "secret", **extra}
+    body = {"hash_pid": "hash-pid", "wrp_service_id": 21, "password": "secret", **extra_body}
     response = client.post(route, json=body)
 
-    assert response.status_code == 422, response.get_data(as_text=True)
-    message = response.get_json()["message"]
-    assert message.startswith("Provided attestation 61: meta is stored in a legacy format")
-    assert repr(legacy_meta) in message
-
-
-def test_wrp_service_with_a_valid_provided_attestation_is_decoded(db_rows):
-    db_rows.append(wrp_service_row(json.dumps(PID_META)))
-
-    [service] = models.get_wrp_service_id(21)
-
-    assert service["provides_attestations"] == [{"format": "dc+sd-jwt", "meta": PID_META}]
+    assert response.status_code == 400, response.get_data(as_text=True)
+    assert response.get_json()["message"] == (
+        "Wallet Relying Party Service 21 has no support URI; a support URI is required to issue an access certificate."
+    )
